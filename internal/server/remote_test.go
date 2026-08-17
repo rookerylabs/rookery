@@ -93,6 +93,52 @@ func TestRemoteCRUD(t *testing.T) {
 	}
 }
 
+func TestRemoteOrderingReloadBeforeRestart(t *testing.T) {
+	srv, sysd, dir := newRemoteServer(t)
+	content := "[Container]\nImage=docker.io/library/redis:7\n"
+	rec, _ := doJSON(t, srv, "PUT", "/api/units/nas/cache.container",
+		fmt.Sprintf(`{"content": %q, "restart": true}`, content))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT: %d %s", rec.Code, rec.Body.String())
+	}
+	if _, err := os.ReadFile(filepath.Join(dir, "cache.container")); err != nil {
+		t.Fatalf("remote file not on disk: %v", err)
+	}
+	// Strict ordering: daemon-reload before restart, both against remote scope.
+	reloadIdx, restartIdx := -1, -1
+	for i, c := range sysd.calls {
+		if strings.Contains(c, "daemon-reload") && reloadIdx == -1 {
+			reloadIdx = i
+		}
+		if strings.Contains(c, "restart") && restartIdx == -1 {
+			restartIdx = i
+		}
+	}
+	if reloadIdx == -1 || restartIdx == -1 {
+		t.Fatalf("calls = %v, want daemon-reload and restart", sysd.calls)
+	}
+	if reloadIdx > restartIdx {
+		t.Errorf("ordering violation: daemon-reload at %d must be before restart at %d; calls=%v", reloadIdx, restartIdx, sysd.calls)
+	}
+	for _, c := range sysd.calls {
+		if !strings.Contains(c, "root@nas") {
+			t.Errorf("call not scoped to remote: %q", c)
+		}
+	}
+	// Without restart, only reload should appear.
+	srv2, sysd2, _ := newRemoteServer(t)
+	rec, _ = doJSON(t, srv2, "PUT", "/api/units/nas/cache2.container",
+		fmt.Sprintf(`{"content": %q, "restart": false}`, content))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("no-restart status %d", rec.Code)
+	}
+	for _, c := range sysd2.calls {
+		if strings.Contains(c, "restart") {
+			t.Errorf("restart issued without request: %v", sysd2.calls)
+		}
+	}
+}
+
 func TestRemoteUpdates(t *testing.T) {
 	srv, sysd, _ := newRemoteServer(t)
 	srv.resolve = func(_ context.Context, _ string) (string, error) { return "sha256:new", nil }

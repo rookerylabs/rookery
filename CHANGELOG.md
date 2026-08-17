@@ -36,6 +36,8 @@ GitHub release notes may include the full commit list.
 - Update-drift rows carry their node so they follow the node picker.
 - CodeMirror editor with Quadlet key autocompletion, Ctrl+S save, and
   unsaved-changes guards.
+- Safe apply: the editor's review dialog now diffs against a fresh disk read (rebase on concurrent edit with a "changed on disk" banner) and offers restart at the commit decision point (write → daemon-reload → restart). The atomic apply ordering and zero-loss fallback (reload/restart/git failure → file persisted + warning) are proven by automated tests across local, ssh-remote, and agent-backed areas, plus Playwright E2E on desktop and 390×844 mobile.
+
 
 ### Fixed
 

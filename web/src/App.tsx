@@ -1321,6 +1321,7 @@ function UnitDetail() {
   const [error, setError] = useState("");
   const [members, setMembers] = useState<Unit[]>([]);
   const [acting, setActing] = useState("");
+  const [conflict, setConflict] = useState(false);
   const cls = unit ? stateClass(unit) : "unknown";
   const dirtyRef = useRef(false);
   useEffect(() => {
@@ -1337,6 +1338,7 @@ function UnitDetail() {
         setSavedContent(body.content);
       }
       setError("");
+      setConflict(false);
       if (body.unit.kind === "pod") {
         const all = await api<{ units?: Unit[] }>("/api/units");
         setMembers((all.body.units || []).filter((u) => u.scope === scope && u.pod === name));
@@ -1416,12 +1418,36 @@ function UnitDetail() {
         return;
       }
       setSavedContent(content);
+      setConflict(false);
       (body.warnings || []).forEach((warning) => toast(warning, true));
       toast(`saved ${name} + daemon-reload`);
       load();
     } catch (e) {
-      toast((e as Error).message, true);
+      const msg = (e as Error).message;
+      if (msg.includes("409") || msg.toLowerCase().includes("changed on disk") || msg.toLowerCase().includes("changed on the agent")) {
+        setConflict(true);
+      }
+      toast(msg, true);
     }
+  }
+
+  async function rebasePreview(): Promise<boolean> {
+    try {
+      const { body } = await api<{ unit: Unit; content: string }>(`/api/units/${encodeURIComponent(scope)}/${encodeURIComponent(name)}`);
+      if (body.content !== savedContent) {
+        setSavedContent(body.content);
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  async function resolveConflict(): Promise<boolean> {
+    const changed = await rebasePreview();
+    setConflict(false);
+    return changed;
   }
 
   if (error) return <Page title="Unit not available"><p className="banner banner-error">{error}</p></Page>;
@@ -1458,6 +1484,9 @@ function UnitDetail() {
           changed={changed}
           onValidate={validate}
           onSave={save}
+          onPrepareReview={rebasePreview}
+          conflict={conflict}
+          onResolveConflict={resolveConflict}
         />
       )}
       {tab === "logs" && <LogsTab scope={scope} name={name} aggregateMembers={unit.kind === "pod"} />}
@@ -1510,7 +1539,7 @@ function OverviewTab({ unit, members }: { unit: Unit; members: Unit[] }) {
   );
 }
 
-function EditorTab({ unit, content, setContent, savedContent, validation, changed, onValidate, onSave }: {
+function EditorTab({ unit, content, setContent, savedContent, validation, changed, onValidate, onSave, onPrepareReview, conflict, onResolveConflict }: {
   unit: Unit;
   content: string;
   setContent: (v: string) => void;
@@ -1519,17 +1548,31 @@ function EditorTab({ unit, content, setContent, savedContent, validation, change
   changed: boolean;
   onValidate: () => void;
   onSave: (restart: boolean) => void;
+  onPrepareReview: () => Promise<boolean>;
+  conflict: boolean;
+  onResolveConflict: () => Promise<boolean>;
 }) {
   const { auth } = useApiContext();
   const [restart, setRestart] = useState(false);
   const [review, setReview] = useState(false);
+  const [diskChanged, setDiskChanged] = useState(false);
   const readOnly = auth.readOnly || unit.readOnly;
   useDirtyGuard(changed);
+  async function openReview() {
+    const changedOnDisk = await onPrepareReview();
+    setDiskChanged(changedOnDisk);
+    setReview(true);
+  }
+  async function resolveConflict() {
+    const changedOnDisk = await onResolveConflict();
+    setDiskChanged(changedOnDisk);
+    setReview(true);
+  }
   useEffect(() => {
     const onKey = (ev: KeyboardEvent) => {
       if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "s" && !readOnly) {
         ev.preventDefault();
-        if (changed) setReview(true);
+        if (changed) void openReview();
       }
     };
     window.addEventListener("keydown", onKey);
@@ -1545,8 +1588,7 @@ function EditorTab({ unit, content, setContent, savedContent, validation, change
     <Panel title="Unit file" icon={SquarePen}>
       <div className="editor-actions">
         <button className="btn" onClick={onValidate}><Check size={16} /> Validate</button>
-        {!readOnly && <button className="btn btn-accent" disabled={!changed} onClick={() => setReview(true)}><Save size={16} /> Save + reload</button>}
-        {!readOnly && <label className="check"><input type="checkbox" checked={restart} onChange={(e) => setRestart(e.target.checked)} /> restart after save</label>}
+        {!readOnly && <button className="btn btn-accent" disabled={!changed} onClick={() => void openReview()}><Save size={16} /> Save + reload</button>}
         {!readOnly && unit.kind === "container" && (
           <select className="input" defaultValue="" onChange={(e) => { const lines = gpuSnippets[e.target.value]; e.currentTarget.value = ""; if (lines) setContent(insertIntoSection(content, "Container", lines)); }}>
             <option value="">Add GPU...</option>
@@ -1556,13 +1598,22 @@ function EditorTab({ unit, content, setContent, savedContent, validation, change
           </select>
         )}
       </div>
-      <CodeEditor value={content} onChange={setContent} readOnly={readOnly} onSave={() => changed && setReview(true)} />
+      <CodeEditor value={content} onChange={setContent} readOnly={readOnly} onSave={() => { if (changed) void openReview(); }} />
+      {conflict && (
+        <div className="banner banner-error" style={{ marginTop: 12 }}>
+          <b>Conflict:</b> file changed on disk since this editor loaded it. Your edits are kept.
+          <button className="btn btn-sm" style={{ marginLeft: 12 }} onClick={() => void resolveConflict()}>Reload from disk (keep my edits)</button>
+        </div>
+      )}
       {validation && <ValidationBlock validation={validation.validation} hints={validation.hints || []} />}
       {review && (
         <div className="review-box">
-          <div className="review-head"><b>Review changes</b><button className="btn icon-only" onClick={() => setReview(false)}><X size={16} /></button></div>
+          <div className="review-head"><b>Review changes</b><button className="btn icon-only" onClick={() => { setReview(false); setDiskChanged(false); }}><X size={16} /></button></div>
+          {diskChanged && <p className="banner banner-warn">Changed on disk — diff rebased to current file. Your edits are kept.</p>}
           <DiffView before={savedContent} after={content} />
-          <button className="btn btn-accent" onClick={() => { setReview(false); onSave(restart); }}>Confirm save + reload</button>
+          <p className="muted" style={{ marginTop: 8 }}>Apply sequence: write → daemon-reload{restart ? " → restart" : ""}</p>
+          <label className="check" style={{ marginTop: 8 }}><input type="checkbox" checked={restart} onChange={(e) => setRestart(e.target.checked)} /> restart after save</label>
+          <div style={{ marginTop: 10 }}><button className="btn btn-accent" onClick={() => { setReview(false); setDiskChanged(false); onSave(restart); }}>Confirm save + reload</button></div>
         </div>
       )}
     </Panel>
