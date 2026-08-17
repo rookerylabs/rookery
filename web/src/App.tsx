@@ -4,7 +4,7 @@ import {
   completionKeymap,
 } from "@codemirror/autocomplete";
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
-import { bracketMatching, defaultHighlightStyle, foldGutter, indentOnInput, StreamLanguage, syntaxHighlighting } from "@codemirror/language";
+import { bracketMatching, defaultHighlightStyle, foldGutter, indentOnInput, syntaxHighlighting } from "@codemirror/language";
 import { searchKeymap } from "@codemirror/search";
 import { EditorState, Extension } from "@codemirror/state";
 import { drawSelection, EditorView, highlightActiveLine, highlightActiveLineGutter, highlightSpecialChars, keymap, lineNumbers } from "@codemirror/view";
@@ -58,6 +58,7 @@ import {
 import React, { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, Navigate, Route, Routes, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { defaultAuth, IMPORT_MODES, TEMPLATES } from "./constants";
+import { checkQuadletSyntax, unitFileLanguage } from "./quadlet-syntax";
 import { openChannel } from "./ws";
 import {
   AuthState,
@@ -773,16 +774,7 @@ function quadletCompletions(ctx: CompletionContext) {
   };
 }
 
-const unitFileLanguage = StreamLanguage.define({
-  token(stream) {
-    if (stream.sol() && stream.match(/^\s*[#;].*/)) return "comment";
-    if (stream.sol() && stream.match(/^\[[^\]]*\]\s*$/)) return "keyword";
-    if (stream.sol() && stream.match(/^[A-Za-z][\w.-]*(?=\s*=)/)) return "propertyName";
-    if (stream.match(/^=/)) return "operator";
-    stream.skipToEnd();
-    return null;
-  },
-});
+
 
 function CodeEditor({ value, onChange, readOnly, small, short, onSave }: { value: string; onChange: (value: string) => void; readOnly?: boolean; small?: boolean; short?: boolean; onSave?: () => void }) {
   const host = useRef<HTMLDivElement | null>(null);
@@ -1557,6 +1549,10 @@ function EditorTab({ unit, content, setContent, savedContent, validation, change
   const [review, setReview] = useState(false);
   const [diskChanged, setDiskChanged] = useState(false);
   const readOnly = auth.readOnly || unit.readOnly;
+  const syntaxIssues = useMemo(() => checkQuadletSyntax(content), [content]);
+  const hasSyntaxErrors = syntaxIssues.length > 0;
+  const saveDisabled = !changed || hasSyntaxErrors;
+  const saveTitle = hasSyntaxErrors ? `Fix syntax errors before saving: ${syntaxIssues[0].message}` : !changed ? "No changes to save" : "";
   useDirtyGuard(changed);
   async function openReview() {
     const changedOnDisk = await onPrepareReview();
@@ -1572,12 +1568,12 @@ function EditorTab({ unit, content, setContent, savedContent, validation, change
     const onKey = (ev: KeyboardEvent) => {
       if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "s" && !readOnly) {
         ev.preventDefault();
-        if (changed) void openReview();
+        if (changed && !hasSyntaxErrors) void openReview();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [changed, readOnly]);
+  }, [changed, readOnly, hasSyntaxErrors]);
   const gpuSnippets: Record<string, string[]> = {
     nvidia: ["AddDevice=nvidia.com/gpu=all"],
     vaapi: ["AddDevice=/dev/dri"],
@@ -1588,7 +1584,7 @@ function EditorTab({ unit, content, setContent, savedContent, validation, change
     <Panel title="Unit file" icon={SquarePen}>
       <div className="editor-actions">
         <button className="btn" onClick={onValidate}><Check size={16} /> Validate</button>
-        {!readOnly && <button className="btn btn-accent" disabled={!changed} onClick={() => void openReview()}><Save size={16} /> Save + reload</button>}
+        {!readOnly && <button className="btn btn-accent" disabled={saveDisabled} title={saveTitle} aria-disabled={saveDisabled} onClick={() => void openReview()}><Save size={16} /> Save + reload</button>}
         {!readOnly && unit.kind === "container" && (
           <select className="input" defaultValue="" onChange={(e) => { const lines = gpuSnippets[e.target.value]; e.currentTarget.value = ""; if (lines) setContent(insertIntoSection(content, "Container", lines)); }}>
             <option value="">Add GPU...</option>
@@ -1598,11 +1594,16 @@ function EditorTab({ unit, content, setContent, savedContent, validation, change
           </select>
         )}
       </div>
-      <CodeEditor value={content} onChange={setContent} readOnly={readOnly} onSave={() => { if (changed) void openReview(); }} />
+      <CodeEditor value={content} onChange={setContent} readOnly={readOnly} onSave={() => { if (changed && !hasSyntaxErrors) void openReview(); }} />
       {conflict && (
         <div className="banner banner-error" style={{ marginTop: 12 }}>
           <b>Conflict:</b> file changed on disk since this editor loaded it. Your edits are kept.
           <button className="btn btn-sm" style={{ marginLeft: 12 }} onClick={() => void resolveConflict()}>Reload from disk (keep my edits)</button>
+        </div>
+      )}
+      {!readOnly && hasSyntaxErrors && (
+        <div className="validation syntax-errors" data-testid="syntax-errors">
+          <pre className="output err">{syntaxIssues.map((iss) => `line ${iss.line}: ${iss.message}`).join("\n")}</pre>
         </div>
       )}
       {validation && <ValidationBlock validation={validation.validation} hints={validation.hints || []} />}
@@ -1621,9 +1622,13 @@ function EditorTab({ unit, content, setContent, savedContent, validation, change
 }
 
 function ValidationBlock({ validation, hints }: { validation?: ValidationResult; hints: string[] }) {
+  const status = validation ? (() => {
+    const base = validation.available ? (validation.valid ? "valid" : "invalid") : "validator unavailable";
+    return validation.stage ? `${base} (${validation.stage})` : base;
+  })() : "";
   return (
     <div className="validation">
-      {validation && <pre className={`output ${validation.valid ? "ok" : "err"}`}>{`${validation.available ? (validation.valid ? "valid" : "invalid") : "validator unavailable"}${validation.output ? `\n\n${validation.output}` : ""}`}</pre>}
+      {validation && <pre className={`output ${validation.valid ? "ok" : "err"}`}>{`${status}${validation.output ? `\n\n${validation.output}` : ""}`}</pre>}
       {hints.map((h) => <p key={h} className="banner banner-warn">{h}</p>)}
     </div>
   );
@@ -2261,6 +2266,8 @@ function NewUnitForm({ onCreated, initialKind }: { onCreated?: () => void; initi
   const [baseName, setBaseName] = useState("");
   const [content, setContent] = useState(TEMPLATES[startKind]);
   const [validation, setValidation] = useState<{ validation?: ValidationResult; hints?: string[] } | null>(null);
+  const syntaxIssues = useMemo(() => checkQuadletSyntax(content), [content]);
+  const hasSyntaxErrors = syntaxIssues.length > 0;
   const dirty = baseName.trim() !== "" || content !== TEMPLATES[kind];
   useDirtyGuard(dirty);
 
@@ -2280,6 +2287,9 @@ function NewUnitForm({ onCreated, initialKind }: { onCreated?: () => void; initi
   async function create() {
     if (!baseName.trim()) {
       toast("name required", true);
+      return;
+    }
+    if (hasSyntaxErrors) {
       return;
     }
     const name = `${baseName.trim()}.${kind}`;
@@ -2306,7 +2316,12 @@ function NewUnitForm({ onCreated, initialKind }: { onCreated?: () => void; initi
         <select className="input" value={scope} onChange={(e) => setScope(e.target.value)}>{scopes.map((s) => <option key={s}>{s}</option>)}</select>
       </div>
       <CodeEditor value={content} onChange={setContent} />
-      <button className="btn btn-accent" onClick={create}><Check size={16} /> Validate + create</button>
+      {hasSyntaxErrors && (
+        <div className="validation syntax-errors" data-testid="syntax-errors">
+          <pre className="output err">{syntaxIssues.map((iss) => `line ${iss.line}: ${iss.message}`).join("\n")}</pre>
+        </div>
+      )}
+      <button className="btn btn-accent" onClick={create} disabled={hasSyntaxErrors} title={hasSyntaxErrors ? `Fix syntax errors before creating: ${syntaxIssues[0].message}` : ""} aria-disabled={hasSyntaxErrors}><Check size={16} /> Validate + create</button>
       {validation && <ValidationBlock validation={validation.validation} hints={validation.hints || []} />}
     </>
   );

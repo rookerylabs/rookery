@@ -13,7 +13,7 @@ Images); live podman resources with managed/unmanaged and used/unused flags,
 inspect overlays, and unmanaged-object delete; node-scoped management (global
 node picker scoping every view and action, Fleet "manage" shortcut); prune of
 all unused images across nodes; runtime ssh node add/remove; per-node display
-names/colors; CodeMirror editor with Quadlet completion. Remaining agent
+names/colors; CodeMirror editor with Quadlet completion; two-sided structural save gate (browser + areaValidate), extracted testable Quadlet tokenizer, editor e2e coverage (ROOK-005). Remaining agent
 gaps: heartbeat/last-seen, event streaming, agent-side dangling-image prune.
 
 Prioritized work list derived from a full code/PRD gap analysis (2026-07-09).

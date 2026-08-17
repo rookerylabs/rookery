@@ -147,6 +147,8 @@ export interface ValidationResult {
   available?: boolean;
   valid?: boolean;
   output?: string;
+  stage?: string;
+  generator?: string;
 }
 
 export interface UpdateInfo {

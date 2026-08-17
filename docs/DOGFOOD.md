@@ -55,6 +55,8 @@ Use a disposable workload first, not a production service.
 
 ## 4. Write-Path Pass
 
+Obviously-broken files are now blocked in the browser before any request, and server-side even when the host generator is missing (SSH + systemctl fallback unchanged — files on disk remain the truth).
+
 Run this only against a disposable unit such as `rookery-smoke.container`.
 
 - Create a new `.container` unit from the template.

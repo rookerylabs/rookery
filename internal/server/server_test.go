@@ -75,11 +75,11 @@ func (f *fakeSystemd) Status(_ context.Context, _ systemd.Scope, units []string)
 }
 
 func okValidator(_ context.Context, _ bool, _, _ string) (quadlet.ValidationResult, error) {
-	return quadlet.ValidationResult{Available: true, Valid: true, Output: "ok"}, nil
+	return quadlet.ValidationResult{Available: true, Valid: true, Output: "ok", Stage: "generator"}, nil
 }
 
 func rejectValidator(_ context.Context, _ bool, _, _ string) (quadlet.ValidationResult, error) {
-	return quadlet.ValidationResult{Available: true, Valid: false, Output: "bad key"}, nil
+	return quadlet.ValidationResult{Available: true, Valid: false, Output: "bad key", Stage: "generator"}, nil
 }
 
 func newTestServer(t *testing.T, validate ValidateFunc) (*Server, *fakeSystemd, string) {
@@ -1125,6 +1125,85 @@ func TestValidateEndpoint(t *testing.T) {
 	}
 	if v := body["validation"].(map[string]any); v["valid"] != false {
 		t.Errorf("validation = %v", v)
+	}
+}
+
+func TestPutUnitSyntaxGate(t *testing.T) {
+	srv, sysd, dir := newTestServer(t, okValidator)
+	rec, body := doJSON(t, srv, "PUT", "/api/units/system/bad.container", `{"content": "[Container\nImage=nginx"}`)
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("syntax gate: status %d, want 422", rec.Code)
+	}
+	v := body["validation"].(map[string]any)
+	if v["valid"] != false {
+		t.Errorf("validation valid = %v, want false", v["valid"])
+	}
+	if v["stage"] != "syntax" {
+		t.Errorf("validation stage = %v, want syntax", v["stage"])
+	}
+	out, _ := v["output"].(string)
+	if !strings.Contains(strings.ToLower(out), "malformed") {
+		t.Errorf("validation output = %q, want malformed header", out)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "bad.container")); !os.IsNotExist(err) {
+		t.Error("rejected unit must not be written to disk")
+	}
+	if len(sysd.calls) != 0 {
+		t.Errorf("rejected unit must not touch systemd; calls = %v", sysd.calls)
+	}
+}
+
+func TestPutUnitSyntaxGateAllowsValid(t *testing.T) {
+	srv, sysd, dir := newTestServer(t, okValidator)
+	content := "[Container]\nImage=docker.io/library/nginx:latest\n"
+	rec, body := doJSON(t, srv, "PUT", "/api/units/system/web.container", fmt.Sprintf(`{"content": %q, "restart": false}`, content))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("valid content: status %d: %s", rec.Code, rec.Body.String())
+	}
+	if body["validation"] != nil {
+		if v, ok := body["validation"].(map[string]any); ok && v["valid"] == false {
+			t.Errorf("valid content rejected: %v", v)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "web.container")); err != nil {
+		t.Fatalf("valid unit not written: %v", err)
+	}
+	joined := strings.Join(sysd.calls, "; ")
+	if !strings.Contains(joined, "daemon-reload") {
+		t.Errorf("valid save must trigger daemon-reload; calls = %q", joined)
+	}
+}
+
+func TestValidateSyntaxGate(t *testing.T) {
+	srv, _, _ := newTestServer(t, okValidator)
+	rec, body := doJSON(t, srv, "POST", "/api/validate", `{"scope":"system","name":"x.container","content":"Image=nginx"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d", rec.Code)
+	}
+	v := body["validation"].(map[string]any)
+	if v["valid"] != false {
+		t.Errorf("validation = %v, want valid=false", v)
+	}
+	if v["stage"] != "syntax" {
+		t.Errorf("stage = %v, want syntax", v["stage"])
+	}
+	if !strings.Contains(strings.ToLower(v["output"].(string)), "outside") {
+		t.Errorf("output = %q, want outside of any section", v["output"])
+	}
+}
+
+func TestPutUnitGeneratorRejectionStage(t *testing.T) {
+	srv, _, _ := newTestServer(t, rejectValidator)
+	rec, body := doJSON(t, srv, "PUT", "/api/units/system/bad2.container", `{"content": "[Container]\nImage=nginx\n"}`)
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("status %d, want 422", rec.Code)
+	}
+	v := body["validation"].(map[string]any)
+	if v["valid"] != false {
+		t.Errorf("valid = %v, want false", v["valid"])
+	}
+	if v["stage"] != "generator" {
+		t.Errorf("stage = %v, want generator", v["stage"])
 	}
 }
 

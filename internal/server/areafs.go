@@ -99,12 +99,26 @@ func discoverArea(ctx context.Context, area Area) ([]discovered, error) {
 }
 
 // areaValidate dry-runs content through the Quadlet generator of the host
-// the unit will actually run on.
+// the unit will actually run on, but first gates on structural syntax
+// independent of generator availability.
 func (s *Server) areaValidate(ctx context.Context, area Area, name, content string) (quadlet.ValidationResult, error) {
-	if area.Remote() {
-		return rhost.ValidateRemote(ctx, area.Scope.SSH, !area.Scope.IsSystem(), name, content)
+	if _, err := quadlet.Parse([]byte(content)); err != nil {
+		return quadlet.ValidationResult{Available: true, Valid: false, Output: err.Error(), Stage: "syntax"}, nil
 	}
-	return s.validate(ctx, !area.Scope.IsSystem(), name, content)
+	var res quadlet.ValidationResult
+	var err error
+	if area.Remote() {
+		res, err = rhost.ValidateRemote(ctx, area.Scope.SSH, !area.Scope.IsSystem(), name, content)
+	} else {
+		res, err = s.validate(ctx, !area.Scope.IsSystem(), name, content)
+	}
+	if err != nil {
+		return res, err
+	}
+	if res.Stage == "" {
+		res.Stage = "generator"
+	}
+	return res, nil
 }
 
 // joinUnitPath keeps remote paths POSIX regardless of the local OS.
