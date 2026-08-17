@@ -62,7 +62,7 @@ func Validate(ctx context.Context, userScope bool, fileName, content string) (Va
 	cmd := exec.CommandContext(ctx, gen, args...)
 	cmd.Env = append(os.Environ(), "QUADLET_UNIT_DIRS="+dir)
 	out, err := cmd.CombinedOutput()
-output := strings.TrimSpace(string(out))
+	output := strings.TrimSpace(string(out))
 	res := ValidationResult{Available: true, Generator: gen, Output: output, Stage: "generator", Issues: ParseDiagnostics(fileName, output)}
 	if err != nil {
 		if _, isExit := err.(*exec.ExitError); !isExit {
