@@ -4,7 +4,7 @@ go 1.25.0
 
 require (
 	github.com/coder/websocket v1.8.15
-	github.com/rookerylabs/rookery-agent-api v0.6.0
+	github.com/rookerylabs/rookery-agent-api v0.7.0
 	modernc.org/sqlite v1.53.0
 )
 
@@ -19,5 +19,3 @@ require (
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.11.0 // indirect
 )
-
-replace github.com/rookerylabs/rookery-agent-api => /home/tobagin/Projects/Rookery/rookery-agent-api/.worktrees/sleek-shore
