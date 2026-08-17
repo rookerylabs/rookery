@@ -38,7 +38,7 @@ and UI-managed settings, in `rookery.db`.
 ## Features
 
 - **Dashboard** — every Quadlet unit grouped by state (failed / running /
-  stopped), host metrics, restart-loop and exit-code surfacing.
+  stopped), host metrics — CPU, memory, disk, network throughput — restart-loop and exit-code surfacing.
 - **Browser editor** — syntax highlighting, diff preview before every save,
   validation with the host's own `podman-system-generator --dryrun`, then
   atomic write → `daemon-reload` → optional restart. SELinux hints for

@@ -60,6 +60,10 @@ export interface HostInfo {
     cores?: number;
     memTotalKb?: number;
     memAvailKb?: number;
+    diskTotalBytes?: number;
+    diskAvailBytes?: number;
+    netRxBytesSec?: number;
+    netTxBytesSec?: number;
   };
   podman?: { version?: string };
   selinuxEnforcing?: boolean;
@@ -182,6 +186,19 @@ export function fmtBytes(n: number): string {
   if (n < 1048576) return `${Math.max(1, Math.round(n / 1024))} KB`;
   if (n < 1073741824) return `${Math.round(n / 1048576)} MB`;
   return `${(n / 1073741824).toFixed(1)} GB`;
+}
+
+export function diskPct(m: HostInfo["metrics"]): number | null {
+  if (!m || m.diskTotalBytes == null || m.diskTotalBytes <= 0) return null;
+  const avail = m.diskAvailBytes ?? 0;
+  const pct = Math.round(100 * (1 - avail / m.diskTotalBytes));
+  return Math.max(0, Math.min(100, pct));
+}
+
+export function fmtRate(bytesPerSec: number): string {
+  if (bytesPerSec < 1024) return `${Math.round(bytesPerSec)} B/s`;
+  if (bytesPerSec < 1048576) return `${Math.max(1, Math.round(bytesPerSec / 1024))} KB/s`;
+  return `${(bytesPerSec / 1048576).toFixed(1)} MB/s`;
 }
 
 export function lineDiff(before: string, after: string): Array<[string, string]> {

@@ -12,6 +12,10 @@ start, stop, restart, edit, delete, pull, prune, or import workloads.
 Options:
   --url URL       Probe a running Rookery instance. Authenticated installs may
                   return 401; that still proves the server is reachable.
+  --token TOKEN   Bearer token for authenticated installs (or set
+                  ROOKERY_SMOKE_TOKEN). Required for the /api/units systemctl
+                  parity check on installs that require login; without it the
+                  API checks are skipped with a warn.
   --scope SCOPE   Scope name to look for in /api/units output when --url is set.
                   Default: system.
   --mutating      Reserved for future destructive lifecycle checks. Currently
@@ -22,6 +26,7 @@ EOF
 
 url=""
 scope="system"
+token=""
 mutating=0
 
 while [ "$#" -gt 0 ]; do
@@ -32,6 +37,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --scope)
       scope="${2:-}"
+      shift 2
+      ;;
+    --token)
+      token="${2:-}"
       shift 2
       ;;
     --mutating)
@@ -67,6 +76,16 @@ fail() { printf 'fail - %s\n' "$1" >&2; exit 1; }
 
 tmpdir="$(mktemp -d)"
 trap 'rm -rf "$tmpdir"' EXIT
+
+# Every deployed Rookery requires auth (fresh data dirs bootstrap an admin),
+# so the unauthenticated /api/units probe below returns 401 and the parity
+# check is skipped unless a bearer token is supplied here or via
+# ROOKERY_SMOKE_TOKEN. Viewer tokens suffice (read-only GET).
+token="${token:-${ROOKERY_SMOKE_TOKEN:-}}"
+curl_auth=()
+if [ -n "$token" ]; then
+  curl_auth=(-H "Authorization: Bearer $token")
+fi
 
 have() {
   command -v "$1" >/dev/null 2>&1
@@ -158,7 +177,7 @@ if [ -n "$url" ]; then
   esac
 
   units_body="$tmpdir/units.json"
-  units_status="$(curl -ksS -o "$units_body" -w '%{http_code}' "$url/api/units" || true)"
+  units_status="$(curl -ksS "${curl_auth[@]}" -o "$units_body" -w '%{http_code}' "$url/api/units" || true)"
   case "$units_status" in
     200)
       pass "$url/api/units returned 200"
@@ -178,6 +197,129 @@ if [ -n "$url" ]; then
       warn "$url/api/units returned HTTP $units_status"
       ;;
   esac
+
+  # Systemd ground-truth parity: compare /api/units state against systemctl show.
+  if [ "$units_status" = "200" ]; then
+    if ! have python3; then
+      warn "python3 not available; skipping systemctl parity check"
+    elif ! have systemctl; then
+      warn "systemctl not available; skipping parity check"
+    else
+      parity_tsv="$tmpdir/parity.tsv"
+      if ! python3 - "$units_body" "$parity_tsv" <<'PY'
+import json, sys
+path = sys.argv[1]
+out_path = sys.argv[2]
+try:
+  data = json.load(open(path))
+except Exception:
+  sys.exit(0)
+units = data.get("units") or []
+with open(out_path, "w") as out:
+  for u in units:
+    svc = (u.get("service") or "").strip()
+    if not svc:
+      continue
+    scopeKind = (u.get("scopeKind") or "")
+    scopeUser = (u.get("scopeUser") or "")
+    active = (u.get("active") or "")
+    sub = (u.get("sub") or "")
+    load = (u.get("load") or "")
+    out.write(f"{svc}\t{scopeKind}\t{scopeUser}\t{active}\t{sub}\t{load}\n")
+PY
+      then
+        warn "parity check: python reader failed"
+      elif [ ! -s "$parity_tsv" ]; then
+        warn "parity check: no units with service field to compare"
+      else
+        parity_failed=0
+        while IFS="$(printf '\t')" read -r svc scopeKind scopeUser apiActive apiSub apiLoad; do
+          [ -z "$svc" ] && continue
+          if ! printf '%s' "$svc" | grep -Eq '^[A-Za-z0-9_.@:\-]+$'; then
+            warn "parity check: skipping invalid service name $svc"
+            continue
+          fi
+          systemctl_args=""
+          if [ "$scopeKind" = "rootless" ]; then
+            current_user="$(id -un 2>/dev/null || true)"
+            if [ -n "$scopeUser" ] && [ "$scopeUser" != "$current_user" ]; then
+              if printf '%s' "$scopeUser" | grep -Eq '^[A-Za-z0-9_.-]+$'; then
+                systemctl_args="--user --machine $scopeUser@.host"
+              else
+                warn "parity check: skipping invalid scopeUser $scopeUser for $svc"
+                continue
+              fi
+            else
+              systemctl_args="--user"
+            fi
+          fi
+          # shellcheck disable=SC2086
+          show_out="$(systemctl $systemctl_args show "$svc" --property=ActiveState,SubState,LoadState 2>/dev/null || true)"
+          sysActive="$(printf '%s' "$show_out" | sed -n 's/^ActiveState=//p')"
+          sysSub="$(printf '%s' "$show_out" | sed -n 's/^SubState=//p')"
+          sysLoad="$(printf '%s' "$show_out" | sed -n 's/^LoadState=//p')"
+          if [ "$apiActive" = "$sysActive" ] && [ "$apiSub" = "$sysSub" ] && [ "$apiLoad" = "$sysLoad" ]; then
+            pass "$svc parity (active=$apiActive)"
+          else
+            # Allow one re-fetch to tolerate a transitioning unit.
+            units_body2="$tmpdir/units2.json"
+            curl -ksS "${curl_auth[@]}" -o "$units_body2" "$url/api/units" >/dev/null 2>&1 || true
+            if have python3; then
+              apiActive2="$(python3 - "$units_body2" "$svc" <<'PY2'
+import json, sys
+path, svc = sys.argv[1], sys.argv[2]
+try:
+  data=json.load(open(path))
+  for u in data.get("units",[]):
+    if u.get("service")==svc:
+      print(u.get("active") or "", end="")
+      break
+except Exception:
+  pass
+PY2
+)"
+              apiSub2="$(python3 - "$units_body2" "$svc" <<'PY2'
+import json, sys
+path, svc = sys.argv[1], sys.argv[2]
+try:
+  data=json.load(open(path))
+  for u in data.get("units",[]):
+    if u.get("service")==svc:
+      print(u.get("sub") or "", end="")
+      break
+except Exception:
+  pass
+PY2
+)"
+              apiLoad2="$(python3 - "$units_body2" "$svc" <<'PY2'
+import json, sys
+path, svc = sys.argv[1], sys.argv[2]
+try:
+  data=json.load(open(path))
+  for u in data.get("units",[]):
+    if u.get("service")==svc:
+      print(u.get("load") or "", end="")
+      break
+except Exception:
+  pass
+PY2
+)"
+              if [ "$apiActive2" = "$sysActive" ] && [ "$apiSub2" = "$sysSub" ] && [ "$apiLoad2" = "$sysLoad" ]; then
+                pass "$svc parity (active=$sysActive) after re-fetch"
+                continue
+              fi
+              apiActive="$apiActive2"; apiSub="$apiSub2"; apiLoad="$apiLoad2"
+            fi
+            printf 'fail - %s mismatch (api active=%s sub=%s load=%s vs systemctl active=%s sub=%s load=%s)\n' "$svc" "$apiActive" "$apiSub" "$apiLoad" "$sysActive" "$sysSub" "$sysLoad" >&2
+            parity_failed=1
+          fi
+        done < "$parity_tsv"
+        if [ "$parity_failed" -ne 0 ]; then
+          exit 1
+        fi
+      fi
+    fi
+  fi
 fi
 
 pass "non-destructive smoke checks complete"

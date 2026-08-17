@@ -198,6 +198,98 @@ func TestListUnitsSystemdDown(t *testing.T) {
 	}
 }
 
+func TestListUnitsFourKindSystemdParity(t *testing.T) {
+	dir := t.TempDir()
+	for name, content := range map[string]string{
+		"rook.container": "[Container]\nImage=example.test/rook\n",
+		"rook.pod":       "[Pod]\n",
+		"rook.network":   "[Network]\n",
+		"rook.volume":    "[Volume]\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sysd := &fakeSystemd{states: map[string]systemd.UnitStatus{
+		"rook.service":         {Load: "loaded", Active: "active", Sub: "running", UnitFile: "generated"},
+		"rook-pod.service":     {Load: "loaded", Active: "inactive", Sub: "dead", UnitFile: "generated"},
+		"rook-network.service": {Load: "loaded", Active: "failed", Sub: "failed", UnitFile: "generated", Result: "exit-code", ExitCode: 1},
+		"rook-volume.service":  {Load: "not-found", Active: "inactive", Sub: "dead", UnitFile: "generated"},
+	}}
+	srv := New(Options{
+		Areas:    []Area{{Label: "system", Scope: systemd.Scope{}, Dirs: []string{dir}}},
+		Systemd:  sysd,
+		Validate: okValidator,
+		Version:  "test",
+	})
+	rec, body := doJSON(t, srv, "GET", "/api/units", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+	}
+	units, ok := body["units"].([]any)
+	if !ok || len(units) != 4 {
+		t.Fatalf("got %v units, want 4", body["units"])
+	}
+	byName := map[string]map[string]any{}
+	for _, raw := range units {
+		u := raw.(map[string]any)
+		byName[u["name"].(string)] = u
+	}
+	// Exactly four kinds, mapping via generator names.
+	wantKinds := map[string]string{"rook.container": "container", "rook.pod": "pod", "rook.network": "network", "rook.volume": "volume"}
+	for name, wantKind := range wantKinds {
+		u, ok := byName[name]
+		if !ok {
+			t.Fatalf("missing unit %q", name)
+		}
+		if u["kind"] != wantKind {
+			t.Errorf("%s kind = %v, want %q", name, u["kind"], wantKind)
+		}
+		svc, _ := quadlet.ServiceName(name)
+		if u["service"] != svc {
+			t.Errorf("%s service = %v, want %q", name, u["service"], svc)
+		}
+	}
+	// Parity: API echoes exact systemctl-show values.
+	cases := []struct {
+		name     string
+		load     string
+		active   string
+		sub      string
+		result   string
+		exitCode float64
+	}{
+		{"rook.container", "loaded", "active", "running", "", 0},
+		{"rook.pod", "loaded", "inactive", "dead", "", 0},
+		{"rook.network", "loaded", "failed", "failed", "exit-code", 1},
+		{"rook.volume", "not-found", "inactive", "dead", "", 0},
+	}
+	for _, c := range cases {
+		u := byName[c.name]
+		if u["load"] != c.load {
+			t.Errorf("%s load = %v, want %q", c.name, u["load"], c.load)
+		}
+		if u["active"] != c.active {
+			t.Errorf("%s active = %v, want %q", c.name, u["active"], c.active)
+		}
+		if u["sub"] != c.sub {
+			t.Errorf("%s sub = %v, want %q", c.name, u["sub"], c.sub)
+		}
+		// result is omitted when empty, so check "" vs present.
+		gotResult, _ := u["result"].(string)
+		if gotResult != c.result {
+			t.Errorf("%s result = %q, want %q", c.name, gotResult, c.result)
+		}
+		if c.exitCode != 0 && u["exitCode"] != c.exitCode {
+			t.Errorf("%s exitCode = %v, want %v", c.name, u["exitCode"], c.exitCode)
+		}
+	}
+	// Ordering-invariant: pod (inactive) not swapped with container (active).
+	if byName["rook.container"]["active"] == "inactive" || byName["rook.pod"]["active"] == "active" {
+		t.Errorf("status appears swapped: container active=%v pod active=%v", byName["rook.container"]["active"], byName["rook.pod"]["active"])
+	}
+}
+
 func TestMetricsEndpoint(t *testing.T) {
 	srv, _, _ := newTestServer(t, okValidator)
 	rec, _ := doJSON(t, srv, "GET", "/metrics", "")

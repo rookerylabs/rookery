@@ -62,7 +62,9 @@ import { openChannel } from "./ws";
 import {
   AuthState,
   AuditEvent,
+  diskPct,
   fmtBytes,
+  fmtRate,
   GPUDevice,
   HostInfo,
   insertIntoSection,
@@ -850,6 +852,7 @@ function Dashboard({ host }: { host: HostInfo | null }) {
   // fleet inventory); "All nodes" keeps the local host's, as before.
   const m = (selNode && !selNode.local ? selNode.metrics : host?.metrics) || {};
   const memPct = m.memTotalKb ? Math.round(100 * (1 - (m.memAvailKb || 0) / m.memTotalKb)) : null;
+  const dPct = diskPct(m as HostInfo["metrics"]);
 
   return (
     <Page title="Dashboard" kicker={sel ? `Node ${selNode?.displayName || sel}` : "Fleet overview"}>
@@ -879,6 +882,10 @@ function Dashboard({ host }: { host: HostInfo | null }) {
         {m.cpuPct != null && m.cpuPct >= 0 && <MetricTile label="cpu" value={`${m.cpuPct}%`} meter={m.cpuPct} />}
         {m.load1 != null && <MetricTile label={m.cores ? `load 1m · ${m.cores} cores` : "load 1m"} value={m.load1.toFixed(2)} />}
         {memPct != null && <MetricTile label="memory" value={`${memPct}%`} meter={memPct} />}
+        {dPct != null && <MetricTile label="disk" value={`${dPct}%`} meter={dPct} />}
+        {m.netRxBytesSec != null && m.netRxBytesSec >= 0 && m.netTxBytesSec != null && m.netTxBytesSec >= 0 && (
+          <MetricTile label="net" value={`\u2193 ${fmtRate(m.netRxBytesSec)} \u00b7 \u2191 ${fmtRate(m.netTxBytesSec)}`} />
+        )}
         {gpus.length > 0 && <MetricTile label="gpus" value={gpus.length} tone="ok" />}
       </div>
       {loading ? <p className="muted">Loading units...</p> : units.length === 0 ? <EmptyState title="No Quadlet units found" text="Create a unit or import an existing container configuration." /> : null}

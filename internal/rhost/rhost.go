@@ -206,8 +206,8 @@ func PullImage(ctx context.Context, target string, userSession bool, image strin
 
 func Metrics(ctx context.Context, target string) (hostinfo.Metrics, error) {
 	script := `python3 - <<'PY'
-import json, os, platform
-m={"hostname":platform.node(),"kernel":platform.release(),"cores":os.cpu_count() or 0,"cpuPct":-1,"load1":0,"memTotalKb":0,"memAvailKb":0,"uptimeSeconds":0}
+import json, os, platform, time
+m={"hostname":platform.node(),"kernel":platform.release(),"cores":os.cpu_count() or 0,"cpuPct":-1,"load1":0,"memTotalKb":0,"memAvailKb":0,"uptimeSeconds":0,"diskTotalBytes":0,"diskAvailBytes":0,"netRxBytesSec":-1,"netTxBytesSec":-1}
 try:
   m["load1"]=float(open("/proc/loadavg").read().split()[0])
 except Exception: pass
@@ -220,6 +220,36 @@ try:
     if k=="MemTotal": m["memTotalKb"]=n
     if k=="MemAvailable": m["memAvailKb"]=n
 except Exception: pass
+try:
+  st=os.statvfs("/")
+  m["diskTotalBytes"]=st.f_blocks*st.f_frsize
+  m["diskAvailBytes"]=st.f_bavail*st.f_frsize
+except Exception: pass
+def _parse_net():
+  rx=0; tx=0; n=0
+  for line in open("/proc/net/dev").read().splitlines()[2:]:
+    if ":" not in line: continue
+    iface, rest=line.split(":",1)
+    iface=iface.strip()
+    if iface=="lo" or not iface: continue
+    parts=rest.split()
+    if len(parts)<16: raise ValueError("short net line")
+    # strict: every field must be numeric
+    for p in parts:
+      int(p)
+    rx+=int(parts[0]); tx+=int(parts[8]); n+=1
+  if n==0: raise ValueError("no interfaces")
+  return rx, tx
+try:
+  r1,t1=_parse_net()
+  time.sleep(0.5)
+  r2,t2=_parse_net()
+  m["netRxBytesSec"]=(r2-r1)/0.5
+  m["netTxBytesSec"]=(t2-t1)/0.5
+  if m["netRxBytesSec"]<0 or m["netTxBytesSec"]<0:
+    m["netRxBytesSec"]=-1; m["netTxBytesSec"]=-1
+except Exception:
+  m["netRxBytesSec"]=-1; m["netTxBytesSec"]=-1
 print(json.dumps(m))
 PY`
 	out, err := Run(ctx, target, script, nil)
