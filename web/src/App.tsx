@@ -1293,7 +1293,8 @@ function UnitRow({ unit, onChanged, compact = false }: { unit: Unit; onChanged: 
     if (act === "stop" && cls === "running" && !confirm(`Stop ${unit.name}?`)) return;
     setActing(act);
     try {
-      await api(`/api/units/${encodeURIComponent(unit.scope)}/${encodeURIComponent(unit.name)}/action`, { method: "POST", body: JSON.stringify({ action: act }) });
+      const { body } = await api<{ unit?: Unit; warnings?: string[] }>(`/api/units/${encodeURIComponent(unit.scope)}/${encodeURIComponent(unit.name)}/action`, { method: "POST", body: JSON.stringify({ action: act }) });
+      (body.warnings || []).forEach((w) => toast(w, true));
       toast(`${act} ${unit.name}: ok`);
       onChanged();
     } catch (e) {
@@ -1405,9 +1406,12 @@ function UnitDetail() {
     if (action === "stop" && cls === "running" && !confirm(`Stop ${unit.name}?`)) return;
     setActing(action);
     try {
-      await api(`/api/units/${encodeURIComponent(scope)}/${encodeURIComponent(name)}/action`, { method: "POST", body: JSON.stringify({ action }) });
+      const { body } = await api<{ unit?: Unit; warnings?: string[] }>(`/api/units/${encodeURIComponent(scope)}/${encodeURIComponent(name)}/action`, { method: "POST", body: JSON.stringify({ action }) });
+      if (body.unit) setUnit(body.unit);
+      (body.warnings || []).forEach((w) => toast(w, true));
       toast(`${action}: ok`);
-      load();
+      // Background reconciliation for file content; state already applied from response.
+      load({ preserveDirty: true });
     } catch (e) {
       toast(`${action}: ${(e as Error).message}`, true);
     } finally {

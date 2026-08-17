@@ -17,6 +17,7 @@ import (
 
 	"github.com/rookerylabs/rookery/internal/appdb"
 	"github.com/rookerylabs/rookery/internal/gitstore"
+	"github.com/rookerylabs/rookery/internal/podman"
 	"github.com/rookerylabs/rookery/internal/quadlet"
 	"github.com/rookerylabs/rookery/internal/rhost/rhosttest"
 	"github.com/rookerylabs/rookery/internal/systemd"
@@ -1233,5 +1234,218 @@ func TestUIIsServed(t *testing.T) {
 	rec, _ := doJSON(t, srv, "GET", "/", "")
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Rookery") {
 		t.Errorf("GET /: status %d", rec.Code)
+	}
+}
+
+// ROOK-008: cheap action response must not call Podman.
+type countingPodman struct {
+	containersCalls int
+	statsCalls      int
+	inspectCalls    int
+}
+
+func (f *countingPodman) Info(context.Context) (*podman.Info, error) { return &podman.Info{}, nil }
+func (f *countingPodman) Containers(context.Context) ([]podman.ContainerSummary, error) {
+	f.containersCalls++
+	return nil, nil
+}
+func (f *countingPodman) Stats(context.Context) ([]podman.ContainerStats, error) {
+	f.statsCalls++
+	return nil, nil
+}
+func (f *countingPodman) InspectContainer(context.Context, string) ([]byte, error) {
+	f.inspectCalls++
+	return []byte(`[]`), nil
+}
+func (f *countingPodman) StopContainer(context.Context, string) error            { return nil }
+func (f *countingPodman) ImageDigests(context.Context, string) ([]string, error) { return nil, nil }
+func (f *countingPodman) PullImage(context.Context, string) error                { return nil }
+
+func TestActionCheapResponseNoPodmanCalls(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "web.container"), []byte("[Container]\nImage=example.test/web\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sysd := &fakeSystemd{states: map[string]systemd.UnitStatus{
+		"web.service": {Load: "loaded", Active: "active", Sub: "running"},
+	}}
+	pod := &countingPodman{}
+	srv := New(Options{
+		Areas:    []Area{{Label: "system", Scope: systemd.Scope{}, Dirs: []string{dir}}},
+		Systemd:  sysd,
+		Validate: okValidator,
+		Podman:   pod,
+		Version:  "test",
+	})
+	// Action path must be runtime-free.
+	rec, _ := doJSON(t, srv, "POST", "/api/units/system/web.container/action", `{"action":"restart"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("action status %d", rec.Code)
+	}
+	if pod.containersCalls != 0 || pod.statsCalls != 0 || pod.inspectCalls != 0 {
+		t.Fatalf("action path invoked podman: containers=%d stats=%d inspect=%d", pod.containersCalls, pod.statsCalls, pod.inspectCalls)
+	}
+	// GET path must still enrich via runtime (if podman available) — not asserted here but verify it doesn't panic.
+	rec, _ = doJSON(t, srv, "GET", "/api/units/system/web.container", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET status %d", rec.Code)
+	}
+}
+
+func TestActionStatusAfterTransition(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "web.container"), []byte("[Container]\nImage=x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sysd := &fakeSystemd{states: map[string]systemd.UnitStatus{
+		"web.service": {Load: "loaded", Active: "inactive", Sub: "dead"},
+	}}
+	srv := New(Options{
+		Areas:    []Area{{Label: "system", Scope: systemd.Scope{}, Dirs: []string{dir}}},
+		Systemd:  sysd,
+		Validate: okValidator,
+		Version:  "test",
+	})
+	rec, body := doJSON(t, srv, "POST", "/api/units/system/web.container/action", `{"action":"start"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("start status %d", rec.Code)
+	}
+	if len(sysd.calls) != 1 || sysd.calls[0] != "start system web.service" {
+		t.Fatalf("calls = %v, want [start system web.service]", sysd.calls)
+	}
+	if body["unit"] == nil {
+		t.Fatalf("response missing unit")
+	}
+	// The cheap response must still be used for other verbs.
+	rec, body = doJSON(t, srv, "POST", "/api/units/system/web.container/action", `{"action":"stop"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("stop status %d", rec.Code)
+	}
+	if body["unit"] == nil {
+		t.Fatalf("response missing unit")
+	}
+}
+
+func TestFourKindLifecycleActions(t *testing.T) {
+	tests := []struct {
+		name    string
+		service string
+	}{
+		{"rook.container", "rook.service"},
+		{"rook.pod", "rook-pod.service"},
+		{"rook.network", "rook-network.service"},
+		{"rook.volume", "rook-volume.service"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, tc.name), []byte("[Container]\nImage=example.test/rook\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			sysd := &fakeSystemd{states: map[string]systemd.UnitStatus{
+				tc.service: {Load: "loaded", Active: "active", Sub: "running"},
+			}}
+			srv := New(Options{
+				Areas:    []Area{{Label: "system", Scope: systemd.Scope{}, Dirs: []string{dir}}},
+				Systemd:  sysd,
+				Validate: okValidator,
+				Version:  "test",
+			})
+			// start maps to correct service
+			rec, _ := doJSON(t, srv, "POST", "/api/units/system/"+tc.name+"/action", `{"action":"start"}`)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("start status %d", rec.Code)
+			}
+			if sysd.calls[0] != "start system "+tc.service {
+				t.Fatalf("start call = %q, want start system %s", sysd.calls[0], tc.service)
+			}
+			// enable writes WantedBy and daemon-reloads
+			sysd.calls = nil
+			rec, _ = doJSON(t, srv, "POST", "/api/units/system/"+tc.name+"/action", `{"action":"enable"}`)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("enable status %d: %s", rec.Code, rec.Body.String())
+			}
+			data, _ := os.ReadFile(filepath.Join(dir, tc.name))
+			if !strings.Contains(string(data), "WantedBy=multi-user.target") {
+				t.Fatalf("enable content = %q", string(data))
+			}
+			if len(sysd.calls) == 0 || sysd.calls[0] != "daemon-reload system " {
+				t.Fatalf("enable calls = %v, want daemon-reload first", sysd.calls)
+			}
+			// disable strips all four keys
+			sysd.calls = nil
+			rec, _ = doJSON(t, srv, "POST", "/api/units/system/"+tc.name+"/action", `{"action":"disable"}`)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("disable status %d", rec.Code)
+			}
+			data, _ = os.ReadFile(filepath.Join(dir, tc.name))
+			for _, key := range []string{"WantedBy=", "RequiredBy=", "Alias=", "UpheldBy="} {
+				if strings.Contains(string(data), key) {
+					t.Fatalf("disable still contains %q: %q", key, string(data))
+				}
+			}
+		})
+	}
+}
+
+func TestSetInstallEnabledStripsUpheldBy(t *testing.T) {
+	content := "[Install]\nWantedBy=default.target\nUpheldBy=default.target\nAlias=foo.service\nRequiredBy=multi-user.target\n"
+	got := setInstallEnabled(content, false, "multi-user.target")
+	for _, key := range []string{"WantedBy=", "RequiredBy=", "Alias=", "UpheldBy="} {
+		if strings.Contains(got, key) {
+			t.Fatalf("disable kept %q: %q", key, got)
+		}
+	}
+}
+
+func TestActionEnableDisableReadOnlyConflict(t *testing.T) {
+	primary := t.TempDir()
+	secondary := t.TempDir()
+	if err := os.WriteFile(filepath.Join(secondary, "vendored.container"), []byte("[Container]\nImage=x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srv := New(Options{
+		Areas:    []Area{{Label: "system", Scope: systemd.Scope{}, Dirs: []string{primary, secondary}}},
+		Systemd:  &fakeSystemd{},
+		Validate: okValidator,
+	})
+	rec, _ := doJSON(t, srv, "POST", "/api/units/system/vendored.container/action", `{"action":"enable"}`)
+	if rec.Code != http.StatusConflict {
+		t.Errorf("enable read-only: status %d, want 409", rec.Code)
+	}
+	rec, _ = doJSON(t, srv, "POST", "/api/units/system/vendored.container/action", `{"action":"disable"}`)
+	if rec.Code != http.StatusConflict {
+		t.Errorf("disable read-only: status %d, want 409", rec.Code)
+	}
+}
+
+func TestRootlessEnableUsesDefaultTarget(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "app.container"), []byte("[Container]\nImage=x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sysd := &fakeSystemd{states: map[string]systemd.UnitStatus{}}
+	srv := New(Options{
+		Areas:    []Area{{Label: "alice", Scope: systemd.Scope{User: "alice"}, Dirs: []string{dir}}},
+		Systemd:  sysd,
+		Validate: okValidator,
+		Version:  "test",
+	})
+	rec, _ := doJSON(t, srv, "POST", "/api/units/alice/app.container/action", `{"action":"enable"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("enable status %d: %s", rec.Code, rec.Body.String())
+	}
+	data, _ := os.ReadFile(filepath.Join(dir, "app.container"))
+	if !strings.Contains(string(data), "WantedBy=default.target") {
+		t.Fatalf("rootless enable content = %q, want default.target", string(data))
+	}
+	// also start should be scoped to user
+	sysd.calls = nil
+	rec, _ = doJSON(t, srv, "POST", "/api/units/alice/app.container/action", `{"action":"start"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("start status %d", rec.Code)
+	}
+	if len(sysd.calls) == 0 || !strings.Contains(sysd.calls[0], "alice") {
+		t.Fatalf("rootless start call = %v, want alice scope", sysd.calls)
 	}
 }

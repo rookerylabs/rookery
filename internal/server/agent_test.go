@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -80,6 +81,10 @@ func fakeAgentNoValidate(t *testing.T, token string, units []papi.Unit, notFound
 		gotAction = recorded{name: r.PathValue("name"), action: r.PathValue("action"), scope: r.URL.Query().Get(papi.ScopeParam)}
 		_ = json.NewEncoder(w).Encode(papi.ActionResult{Unit: gotAction.name, Action: gotAction.action, OK: true})
 	}))
+	mux.HandleFunc("POST "+papi.PathDaemonReload, guard(func(w http.ResponseWriter, r *http.Request) {
+		agentCalls = append(agentCalls, "daemon-reload "+r.URL.Query().Get(papi.ScopeParam))
+		_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+	}))
 	mux.HandleFunc("GET "+papi.PathMetrics, guard(func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(papi.HostMetrics{Hostname: "pi", Kernel: "6.8.0", Load1: 1.23, Cores: 4, CPUPct: 42, MemTotalKB: 8000000, MemAvailKB: 4000000, UptimeSeconds: 12345, DiskTotalBytes: 100 << 30, DiskAvailBytes: 40 << 30, NetRxBytesSec: 1.5e6, NetTxBytesSec: 0.5e6})
 	}))
@@ -148,6 +153,15 @@ func fakeAgent(t *testing.T, token string, units []papi.Unit) *httptest.Server {
 		agentCalls = append(agentCalls, "action "+gotAction.scope+" "+gotAction.name+" "+gotAction.action)
 		_ = json.NewEncoder(w).Encode(papi.ActionResult{Unit: gotAction.name, Action: gotAction.action, OK: true})
 	}))
+	mux.HandleFunc("POST "+papi.PathDaemonReload, guard(func(w http.ResponseWriter, r *http.Request) {
+		scope := r.URL.Query().Get(papi.ScopeParam)
+		agentCalls = append(agentCalls, "daemon-reload "+scope)
+		if failDaemonReload != nil {
+			http.Error(w, failDaemonReload.Error(), http.StatusInternalServerError)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+	}))
 	mux.HandleFunc("POST "+papi.PathUnitsPrefix+"{name}/validate", guard(func(w http.ResponseWriter, _ *http.Request) {
 		if fakeValidateResult != nil {
 			_ = json.NewEncoder(w).Encode(*fakeValidateResult)
@@ -178,10 +192,11 @@ type written struct{ name, content, deleted, scope string }
 type recorded struct{ name, action, scope string }
 
 var (
-	gotWrite        written
-	gotAction       recorded
-	agentCalls      []string
-	failAgentAction error
+	gotWrite         written
+	gotAction        recorded
+	agentCalls       []string
+	failAgentAction  error
+	failDaemonReload error
 )
 
 func validStub(context.Context, bool, string, string) (quadlet.ValidationResult, error) {
@@ -736,5 +751,144 @@ func TestAgentValidateEndpoint(t *testing.T) {
 	v, _ := body["validation"].(map[string]any)
 	if v["output"] != "x.container: bad" {
 		t.Fatalf("validate output not from agent: %+v", body)
+	}
+}
+
+func TestAgentEnableTriggersDaemonReload(t *testing.T) {
+	ts := fakeAgent(t, "tok", nil)
+	defer ts.Close()
+	gotWrite = written{}
+	agentCalls = nil
+	failDaemonReload = nil
+	s := &Server{areas: []Area{agentArea(ts, "tok")}}
+	r := httptest.NewRequest(http.MethodPost, "/x", strings.NewReader(`{"action":"enable"}`))
+	r.SetPathValue("scope", "pi.tobagin")
+	r.SetPathValue("name", "web.container")
+	w := httptest.NewRecorder()
+	s.handleAction(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("enable status %d body %s", w.Code, w.Body)
+	}
+	if len(agentCalls) != 2 || agentCalls[0] != "write tobagin web.container" || agentCalls[1] != "daemon-reload tobagin" {
+		t.Fatalf("agent calls = %v, want write then daemon-reload", agentCalls)
+	}
+	if !strings.Contains(gotWrite.content, "WantedBy=default.target") {
+		t.Errorf("enable write missing WantedBy: %q", gotWrite.content)
+	}
+	var body map[string]any
+	if err := json.NewDecoder(w.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := body["unit"]; !ok {
+		t.Fatalf("enable response missing unit")
+	}
+	if warns, _ := body["warnings"].([]any); len(warns) != 0 {
+		t.Fatalf("warnings should be empty on success: %v", warns)
+	}
+}
+
+func TestAgentEnableDaemonReloadFailureWarns(t *testing.T) {
+	ts := fakeAgent(t, "tok", nil)
+	defer ts.Close()
+	gotWrite = written{}
+	agentCalls = nil
+	failDaemonReload = fmt.Errorf("reload broke")
+	defer func() { failDaemonReload = nil }()
+	s := &Server{areas: []Area{agentArea(ts, "tok")}}
+	r := httptest.NewRequest(http.MethodPost, "/x", strings.NewReader(`{"action":"enable"}`))
+	r.SetPathValue("scope", "pi.tobagin")
+	r.SetPathValue("name", "web.container")
+	w := httptest.NewRecorder()
+	s.handleAction(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("enable status %d body %s", w.Code, w.Body)
+	}
+	// file must still be written (warnings degrade, not fail)
+	if gotWrite.name != "web.container" {
+		t.Fatalf("file not written despite reload failure: %+v", gotWrite)
+	}
+	var body map[string]any
+	if err := json.NewDecoder(w.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	warns, _ := body["warnings"].([]any)
+	found := false
+	for _, w := range warns {
+		if strings.Contains(w.(string), "daemon-reload") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("warnings = %v, want daemon-reload entry", warns)
+	}
+}
+
+func TestAgentDisableStripsUpheldBy(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer tok" {
+			http.Error(w, "unauth", http.StatusUnauthorized)
+			return
+		}
+		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/file") {
+			_, _ = w.Write([]byte("[Install]\nWantedBy=default.target\nUpheldBy=default.target\n"))
+			return
+		}
+		if r.Method == http.MethodPut {
+			b, _ := io.ReadAll(r.Body)
+			gotWrite = written{name: r.URL.Query().Get("name"), content: string(b), scope: r.URL.Query().Get(papi.ScopeParam)}
+			if gotWrite.name == "" {
+				gotWrite.name = "web.container"
+			}
+			_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+			return
+		}
+		if strings.Contains(r.URL.Path, "daemon-reload") {
+			_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+			return
+		}
+		if strings.Contains(r.URL.Path, "/units") && r.Method == http.MethodGet {
+			_ = json.NewEncoder(w).Encode([]papi.Unit{})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer ts.Close()
+	gotWrite = written{}
+	s := &Server{areas: []Area{agentArea(ts, "tok")}}
+	r := httptest.NewRequest(http.MethodPost, "/x", strings.NewReader(`{"action":"disable"}`))
+	r.SetPathValue("scope", "pi.tobagin")
+	r.SetPathValue("name", "web.container")
+	w := httptest.NewRecorder()
+	s.handleAction(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("disable status %d body %s", w.Code, w.Body)
+	}
+	if strings.Contains(gotWrite.content, "UpheldBy=") || strings.Contains(gotWrite.content, "WantedBy=") {
+		t.Fatalf("disable should strip UpheldBy and WantedBy, got %q", gotWrite.content)
+	}
+}
+
+func TestAgentActionStartReturnsUnit(t *testing.T) {
+	ts := fakeAgent(t, "tok", []papi.Unit{{Name: "web.container", Service: "web.service", Status: papi.Status{Load: "loaded", Active: "active"}}})
+	defer ts.Close()
+	agentCalls = nil
+	s := &Server{areas: []Area{agentArea(ts, "tok")}}
+	r := httptest.NewRequest(http.MethodPost, "/x", strings.NewReader(`{"action":"start"}`))
+	r.SetPathValue("scope", "pi.tobagin")
+	r.SetPathValue("name", "web.container")
+	w := httptest.NewRecorder()
+	s.handleAction(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("start status %d body %s", w.Code, w.Body)
+	}
+	var body map[string]any
+	if err := json.NewDecoder(w.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := body["unit"]; !ok {
+		t.Fatalf("start response missing unit; body=%v", body)
+	}
+	if warns, _ := body["warnings"].([]any); warns != nil && len(warns) != 0 {
+		t.Fatalf("warnings should be empty: %v", warns)
 	}
 }

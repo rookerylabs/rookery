@@ -35,16 +35,11 @@ export async function setupRoutes(page: any, opts: MockOpts, overrides?: Record<
   const data = fixtures(opts);
   await page.route("**/api/**", async (route: any) => {
     const url = route.request().url();
-    if (url.includes("/api/ws") || url.includes("/api/login") || url.includes("/api/auth") || url.includes("/api/onboarding")) {
-      await route.continue();
-      return;
-    }
-    // Allow per-test overrides by pathname
     const u = new URL(url);
     const path = u.pathname;
     const method = route.request().method();
 
-    // Check overrides first: key is like "GET /api/units/system/web.container" or "PUT /api/units/system/web.container"
+    // Allow per-test overrides by pathname — check before the passthrough for ws/login/auth.
     if (overrides) {
       const key = `${method} ${path}`;
       if (overrides[key]) {
@@ -56,6 +51,10 @@ export async function setupRoutes(page: any, opts: MockOpts, overrides?: Record<
         await overrides[path](route);
         return;
       }
+    }
+    if (url.includes("/api/ws") || url.includes("/api/login") || url.includes("/api/auth") || url.includes("/api/onboarding")) {
+      await route.continue();
+      return;
     }
 
     let body: any = null;

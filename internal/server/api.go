@@ -192,6 +192,28 @@ func (s *Server) unitJSONFor(r *http.Request, area Area, name, path string) unit
 	return uj
 }
 
+// unitJSONForState is a runtime-free variant used only by the action path
+// (handleAction) so the 2s feedback budget isn't spent on podman
+// Containers+Stats+Inspect calls. systemctl start/stop/restart block until
+// the job completes, so Status after the action already reflects the
+// post-transition state.
+func (s *Server) unitJSONForState(r *http.Request, area Area, name, path string) unitJSON {
+	service, _ := quadlet.ServiceName(name)
+	uj := unitJSON{
+		Name:     name,
+		Kind:     string(quadlet.KindFromName(name)),
+		Scope:    area.Label,
+		Service:  service,
+		Path:     path,
+		ReadOnly: filepath.Dir(path) != area.Dirs[0],
+		Load:     "unknown",
+	}
+	if statuses, err := s.sysd.Status(r.Context(), area.Scope, []string{service}); err == nil && len(statuses) == 1 {
+		uj.fillStatus(statuses[0])
+	}
+	return uj
+}
+
 func (s *Server) runtimeByService(ctx context.Context, area Area) map[string]unitRuntime {
 	out := map[string]unitRuntime{}
 	if area.ViaAgent() {
@@ -616,7 +638,7 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r, "unit."+req.Action, area.Label+"/"+name, map[string]any{"scope": area.Label, "unit": name, "service": service})
-	writeJSON(w, http.StatusOK, map[string]any{"unit": s.unitJSONFor(r, area, name, path)})
+	writeJSON(w, http.StatusOK, map[string]any{"unit": s.unitJSONForState(r, area, name, path), "warnings": []string{}})
 }
 
 type unitRef struct {
@@ -713,9 +735,14 @@ func (s *Server) setQuadletInstall(w http.ResponseWriter, r *http.Request, area 
 	}
 	service, _ := quadlet.ServiceName(name)
 	s.audit(r, "unit."+action, area.Label+"/"+name, map[string]any{"scope": area.Label, "unit": name, "service": service})
-	writeJSON(w, http.StatusOK, map[string]any{"unit": s.unitJSONFor(r, area, name, path), "warnings": warnings})
+	writeJSON(w, http.StatusOK, map[string]any{"unit": s.unitJSONForState(r, area, name, path), "warnings": warnings})
 }
 
+// setInstallEnabled rewrites the [Install] section for Quadlet enable/disable.
+// Per podman-systemd.unit(5) "Enabling unit files": the podman generator
+// manually applies the [Install] section during generation (daemon-reload and
+// at boot) — only Alias, WantedBy, RequiredBy, and UpheldBy are supported.
+// Enable writes WantedBy=<target>; disable strips all four keys.
 func setInstallEnabled(content string, enabled bool, target string) string {
 	lines := strings.Split(content, "\n")
 	inInstall := false
@@ -744,14 +771,12 @@ func setInstallEnabled(content string, enabled bool, target string) string {
 			key, _, hasValue := strings.Cut(trimmed, "=")
 			if hasValue {
 				switch key {
-				case "WantedBy", "RequiredBy":
+				case "WantedBy", "RequiredBy", "UpheldBy", "Alias":
 					if !enabled {
 						continue
 					}
-					hasWantedBy = true
-				case "Alias":
-					if !enabled {
-						continue
+					if key == "WantedBy" || key == "RequiredBy" {
+						hasWantedBy = true
 					}
 				}
 			}

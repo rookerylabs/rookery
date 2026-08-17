@@ -262,6 +262,10 @@ func (s *Server) setAgentInstall(w http.ResponseWriter, r *http.Request, area Ar
 		httpError(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	warnings := []string{}
+	if err := area.Agent.DaemonReload(r.Context(), area.AgentScope); err != nil {
+		warnings = append(warnings, "daemon-reload: "+err.Error())
+	}
 	action := "disable"
 	if enabled {
 		action = "enable"
@@ -270,7 +274,7 @@ func (s *Server) setAgentInstall(w http.ResponseWriter, r *http.Request, area Ar
 	s.audit(r, "unit."+action, area.Label+"/"+name, map[string]any{"scope": area.Label, "unit": name, "service": service, "via": "agent"})
 	uj := s.agentUnit(r, area, name)
 	enrichFromContent(&uj, name, []byte(content))
-	writeJSON(w, http.StatusOK, map[string]any{"unit": uj, "warnings": []string{}})
+	writeJSON(w, http.StatusOK, map[string]any{"unit": uj, "warnings": warnings})
 }
 
 // handleAgentLogs serves an agent unit's journal as a one-shot SSE stream.
@@ -340,5 +344,10 @@ func (s *Server) handleAgentAction(w http.ResponseWriter, r *http.Request, area 
 	s.audit(r, "unit."+req.Action, area.Label+"/"+name, map[string]any{
 		"scope": area.Label, "unit": name, "service": service, "via": "agent",
 	})
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	uj := s.agentUnit(r, area, name)
+	// Enrich from current file so the response matches local handleAction shape.
+	if data, err := area.Agent.UnitFile(r.Context(), area.AgentScope, name); err == nil {
+		enrichFromContent(&uj, name, data)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"unit": uj, "warnings": []string{}})
 }
