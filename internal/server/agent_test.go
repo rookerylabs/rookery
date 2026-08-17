@@ -18,7 +18,7 @@ import (
 
 var fakeValidateResult *papi.ValidateResult
 
-func fakeAgentNoValidate(t *testing.T, token string, units []papi.Unit) *httptest.Server {
+func fakeAgentNoValidate(t *testing.T, token string, units []papi.Unit, notFound bool) *httptest.Server {
 	t.Helper()
 	mux := http.NewServeMux()
 	guard := func(h http.HandlerFunc) http.HandlerFunc {
@@ -63,7 +63,18 @@ func fakeAgentNoValidate(t *testing.T, token string, units []papi.Unit) *httptes
 	}))
 	mux.HandleFunc("POST "+papi.PathUnitsPrefix+"{name}/{action}", guard(func(w http.ResponseWriter, r *http.Request) {
 		if r.PathValue("action") == "validate" {
-			http.NotFound(w, r)
+			if notFound {
+				http.NotFound(w, r)
+				return
+			}
+			// Mirror what a real pre-validate agent does: its catch-all
+			// {action} route rejects the unknown verb with 400 "unknown action"
+			// (writeJSONStatus(http.StatusBadRequest, ActionResult)) — it is NOT
+			// a 404, so the control-plane fallback must recognize this shape.
+			res := papi.ActionResult{Unit: r.PathValue("name"), Action: "validate", Error: "unknown action"}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(res)
 			return
 		}
 		gotAction = recorded{name: r.PathValue("name"), action: r.PathValue("action"), scope: r.URL.Query().Get(papi.ScopeParam)}
@@ -504,10 +515,38 @@ func TestAgentPutValidationAccept(t *testing.T) {
 }
 
 func TestAgentPutFallbackOldAgent(t *testing.T) {
-	ts := fakeAgentNoValidate(t, "tok", nil)
+	ts := fakeAgentNoValidate(t, "tok", nil, false)
 	defer ts.Close()
 	gotWrite = written{}
 	// control-plane validate stub returns valid; fallback should annotate.
+	s := &Server{areas: []Area{agentArea(ts, "tok")}, validate: validStub}
+	r := httptest.NewRequest(http.MethodPut, "/x", strings.NewReader(`{"content":"[Container]\nImage=x\n"}`))
+	r.SetPathValue("scope", "pi.tobagin")
+	r.SetPathValue("name", "x.container")
+	w := httptest.NewRecorder()
+	s.handlePutUnit(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body %s", w.Code, w.Body)
+	}
+	var body map[string]any
+	if err := json.NewDecoder(w.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	v, _ := body["validation"].(map[string]any)
+	out, _ := v["output"].(string)
+	if !strings.Contains(out, "upgrade agent") {
+		t.Fatalf("fallback annotation missing, output %q", out)
+	}
+	if gotWrite.name != "x.container" {
+		t.Fatalf("write not forwarded on fallback valid: %+v", gotWrite)
+	}
+}
+
+func TestAgentPutFallbackOldAgentRoute404(t *testing.T) {
+	// An agent with no matching route at all answers 404; same visible fallback.
+	ts := fakeAgentNoValidate(t, "tok", nil, true)
+	defer ts.Close()
+	gotWrite = written{}
 	s := &Server{areas: []Area{agentArea(ts, "tok")}, validate: validStub}
 	r := httptest.NewRequest(http.MethodPut, "/x", strings.NewReader(`{"content":"[Container]\nImage=x\n"}`))
 	r.SetPathValue("scope", "pi.tobagin")

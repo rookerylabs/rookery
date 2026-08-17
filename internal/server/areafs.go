@@ -105,7 +105,15 @@ func (s *Server) areaValidate(ctx context.Context, area Area, name, content stri
 	if area.ViaAgent() {
 		res, err := area.Agent.Validate(ctx, area.AgentScope, name, []byte(content))
 		if err != nil {
-			if strings.Contains(err.Error(), "404") || strings.Contains(err.Error(), "405") {
+			// Older agents predate the /validate route. Their catch-all
+			// POST {name}/{action} handler answers 400 "unknown action";
+			// an agent without that route answers 404/405. Both mean "no
+			// validate endpoint": fall back visibly to the control plane's
+			// generator (today's behavior), annotated — never silently.
+			msg := err.Error()
+			oldAgent := strings.Contains(msg, "unknown action") ||
+				strings.Contains(msg, "404") || strings.Contains(msg, "405")
+			if oldAgent {
 				fb, fbErr := s.validate(ctx, !area.Scope.IsSystem(), name, content)
 				if fbErr != nil {
 					return quadlet.ValidationResult{}, fbErr
