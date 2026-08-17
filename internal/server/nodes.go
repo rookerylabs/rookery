@@ -440,13 +440,9 @@ func (s *Server) persistRuntimeRemotes() error {
 	return appdb.PutSetting(s.users.DB(), "remotes", value)
 }
 
-// agentHostMetrics maps the pinned agent API v0.5.0 HostMetrics into the
-// local hostinfo.Metrics. The agent has no disk/net fields, so a struct
-// conversion (hostinfo.Metrics(hm)) no longer compiles once hostinfo grows.
-// Net rates are -1 ("can't tell" per the agent API's own unknown-metrics
-// convention) so the dashboard hides the net tile instead of showing a false
-// 0 B/s; disk fields stay 0 (hidden). A follow-up task will wire real agent
-// values once the agent API is bumped.
+// agentHostMetrics maps agent API HostMetrics (≥ v0.6.0) into hostinfo.Metrics.
+// It stays an explicit field copy — not a struct conversion — so any future
+// field drift on either struct is a compile-visible edit.
 func agentHostMetrics(hm api.HostMetrics) hostinfo.Metrics {
 	return hostinfo.Metrics{
 		Hostname:       hm.Hostname,
@@ -457,9 +453,9 @@ func agentHostMetrics(hm api.HostMetrics) hostinfo.Metrics {
 		MemTotalKB:     hm.MemTotalKB,
 		MemAvailKB:     hm.MemAvailKB,
 		UptimeSeconds:  hm.UptimeSeconds,
-		DiskTotalBytes: 0,
-		DiskAvailBytes: 0,
-		NetRxBytesSec:  -1,
-		NetTxBytesSec:  -1,
+		DiskTotalBytes: hm.DiskTotalBytes,
+		DiskAvailBytes: hm.DiskAvailBytes,
+		NetRxBytesSec:  hm.NetRxBytesSec,
+		NetTxBytesSec:  hm.NetTxBytesSec,
 	}
 }

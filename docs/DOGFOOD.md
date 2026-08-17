@@ -30,7 +30,7 @@ acceptable for reachability checks.
   to manage.
 - Open a running unit, stopped unit, and failed unit if available.
 - Confirm logs render and follow mode can be started and stopped.
-- Confirm host metrics load, including disk and network tiles; agent-backed nodes hide net/disk until the agent serves them.
+- Confirm host metrics load, including disk and network tiles on agent-backed nodes after upgrading the agent image (rookery-agent-api v0.6.0; `GET /v1/metrics` now serves `diskTotalBytes`/`diskAvailBytes`/`netRxBytesSec`/`netTxBytesSec`).
 - Run the systemctl parity check: `scripts/smoke-host.sh --url http://127.0.0.1:7665 --token <viewer-token>`
   (or `ROOKERY_SMOKE_TOKEN`); every unit should print an `ok - <service> parity`
   line with zero `fail -` lines. Without a token the check is skipped, since

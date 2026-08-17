@@ -7,7 +7,7 @@ GitHub release notes may include the full commit list.
 
 ### Added
 
-- Dashboard host metrics strip now shows CPU, memory, disk, and network throughput (disk via `statvfs`, net via two-sample `/proc/net/dev` excluding loopback); ssh-remote nodes keep parity, agent nodes hide net/disk until the agent API serves them. Four-kind (` .container`/`.pod`/`.network`/`.volume`) systemctl parity is proven by `TestListUnitsFourKindSystemdParity` and `scripts/smoke-host.sh --url` comparing `/api/units` against `systemctl show`.
+- Dashboard host metrics strip now shows CPU, memory, disk, and network throughput (disk via `statvfs`, net via two-sample `/proc/net/dev` excluding loopback); ssh-remote and agent-backed nodes keep parity via `rookery-agent-api` v0.6.0 (`diskTotalBytes`/`diskAvailBytes`/`netRxBytesSec`/`netTxBytesSec`) delivered by the agent image rebuild (ghcr `latest`). Four-kind (` .container`/`.pod`/`.network`/`.volume`) systemctl parity is proven by `TestListUnitsFourKindSystemdParity` and `scripts/smoke-host.sh --url` comparing `/api/units` against `systemctl show`.
 - WebSocket channel at `GET /api/ws` (JSON `hello`/`ping`/`pong` envelope, auth-gated via existing session/Bearer gate, 30s keepalive) as plumbing for later log/stats slices; SSE remains the current transport. Proven by Go handshake/protocol tests and a Playwright E2E that boots the real binary at 390×844, asserts no horizontal overflow and correct bottom-nav/sidebar visibility, and observes the live `hello` frame. Single-binary SPA serving is now regression-tested (`index.html` fallback and asset serving).
 - rookery-agent connector: `-agents alias=url` (with a shared `-agent-token`)
   connects a per-host agent that serves every scope on its host — system plus

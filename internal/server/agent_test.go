@@ -11,6 +11,7 @@ import (
 
 	papi "github.com/rookerylabs/rookery-agent-api"
 	"github.com/rookerylabs/rookery/internal/agent"
+	"github.com/rookerylabs/rookery/internal/hostinfo"
 	"github.com/rookerylabs/rookery/internal/quadlet"
 	"github.com/rookerylabs/rookery/internal/systemd"
 )
@@ -70,6 +71,22 @@ func fakeAgent(t *testing.T, token string, units []papi.Unit) *httptest.Server {
 	mux.HandleFunc("POST "+papi.PathUnitsPrefix+"{name}/{action}", guard(func(w http.ResponseWriter, r *http.Request) {
 		gotAction = recorded{name: r.PathValue("name"), action: r.PathValue("action"), scope: r.URL.Query().Get(papi.ScopeParam)}
 		_ = json.NewEncoder(w).Encode(papi.ActionResult{Unit: gotAction.name, Action: gotAction.action, OK: true})
+	}))
+	mux.HandleFunc("GET "+papi.PathMetrics, guard(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(papi.HostMetrics{
+			Hostname:       "pi",
+			Kernel:         "6.8.0",
+			Load1:          1.23,
+			Cores:          4,
+			CPUPct:         42,
+			MemTotalKB:     8000000,
+			MemAvailKB:     4000000,
+			UptimeSeconds:  12345,
+			DiskTotalBytes: 100 << 30,
+			DiskAvailBytes: 40 << 30,
+			NetRxBytesSec:  1.5e6,
+			NetTxBytesSec:  0.5e6,
+		})
 	}))
 	return httptest.NewServer(mux)
 }
@@ -288,5 +305,91 @@ func TestNodeInventoryAgentUnreachable(t *testing.T) {
 	nodes := s.nodeInventory(httptest.NewRequest(http.MethodGet, "/", nil))
 	if len(nodes) != 1 || len(nodes[0].Errors) == 0 {
 		t.Fatalf("want 1 node carrying an error, got %+v", nodes)
+	}
+}
+
+func TestNodeInventoryAgentMetrics(t *testing.T) {
+	ts := fakeAgent(t, "tok", nil)
+	defer ts.Close()
+	s := &Server{areas: []Area{agentArea(ts, "tok")}}
+	nodes := s.nodeInventory(httptest.NewRequest(http.MethodGet, "/", nil))
+	if len(nodes) != 1 {
+		t.Fatalf("got %d nodes, want 1", len(nodes))
+	}
+	m := nodes[0].Metrics
+	if m == nil {
+		t.Fatal("metrics nil, want populated")
+	}
+	if m.DiskTotalBytes != 100<<30 || m.DiskAvailBytes != 40<<30 {
+		t.Errorf("disk = %d, %d; want %d, %d", m.DiskTotalBytes, m.DiskAvailBytes, int64(100<<30), int64(40<<30))
+	}
+	if m.NetRxBytesSec != 1.5e6 || m.NetTxBytesSec != 0.5e6 {
+		t.Errorf("net = %v, %v; want 1.5e6, 0.5e6", m.NetRxBytesSec, m.NetTxBytesSec)
+	}
+	if m.Hostname != "pi" || m.Cores != 4 || m.CPUPct != 42 {
+		t.Errorf("other fields not mapped: %+v", m)
+	}
+}
+
+func TestAgentHostMetricsMapsAllFields(t *testing.T) {
+	hm := papi.HostMetrics{
+		Hostname:       "h",
+		Kernel:         "k",
+		Load1:          9.9,
+		Cores:          8,
+		CPUPct:         77,
+		MemTotalKB:     111,
+		MemAvailKB:     222,
+		UptimeSeconds:  333,
+		DiskTotalBytes: 444,
+		DiskAvailBytes: 555,
+		NetRxBytesSec:  666.6,
+		NetTxBytesSec:  777.7,
+	}
+	m := agentHostMetrics(hm)
+	if m.Hostname != hm.Hostname || m.Kernel != hm.Kernel || m.Load1 != hm.Load1 || m.Cores != hm.Cores || m.CPUPct != hm.CPUPct || m.MemTotalKB != hm.MemTotalKB || m.MemAvailKB != hm.MemAvailKB || m.UptimeSeconds != hm.UptimeSeconds || m.DiskTotalBytes != hm.DiskTotalBytes || m.DiskAvailBytes != hm.DiskAvailBytes || m.NetRxBytesSec != hm.NetRxBytesSec || m.NetTxBytesSec != hm.NetTxBytesSec {
+		t.Fatalf("agentHostMetrics mismatch: got %+v, want %+v", m, hm)
+	}
+}
+
+func TestAgentMetricsJSONTagParity(t *testing.T) {
+	apiM := papi.HostMetrics{
+		Hostname:       "h",
+		Kernel:         "6.1",
+		Load1:          1.5,
+		Cores:          4,
+		CPUPct:         50,
+		MemTotalKB:     1000,
+		MemAvailKB:     500,
+		UptimeSeconds:  999,
+		DiskTotalBytes: 123456789,
+		DiskAvailBytes: 98765432,
+		NetRxBytesSec:  1.23e6,
+		NetTxBytesSec:  4.56e6,
+	}
+	hostM := hostinfo.Metrics{
+		Hostname:       "h",
+		Kernel:         "6.1",
+		Load1:          1.5,
+		Cores:          4,
+		CPUPct:         50,
+		MemTotalKB:     1000,
+		MemAvailKB:     500,
+		UptimeSeconds:  999,
+		DiskTotalBytes: 123456789,
+		DiskAvailBytes: 98765432,
+		NetRxBytesSec:  1.23e6,
+		NetTxBytesSec:  4.56e6,
+	}
+	apiJSON, err := json.Marshal(apiM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostJSON, err := json.Marshal(hostM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(apiJSON) != string(hostJSON) {
+		t.Fatalf("JSON tag parity failed:\n api: %s\nhost: %s", apiJSON, hostJSON)
 	}
 }
