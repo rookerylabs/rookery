@@ -81,6 +81,8 @@ Run this only against a disposable unit such as `rookery-smoke.container`.
 - Configure one remote with `ROOKERY_REMOTES=alias=user@host`.
 - Confirm the remote dashboard scope loads.
 - Confirm remote validation uses the remote host's generator.
+- Confirm agent validation uses the agent host's own generator (`POST /v1/units/{name}/validate` via the agent's `podman-system-generator --dryrun`); the agent container needs read-only bind mounts of `/usr/lib/systemd/system-generators`, `/usr/lib/systemd/user-generators`, `/usr/libexec/podman`, and `/usr/lib/podman` (missing source dirs auto-create as empty and the probe skips non-executables). If the agent's generator cannot exec (e.g. glibc mismatch), validation degrades to `Available=false` with the exec error — do not silently fall back to a vendored parser.
+- Confirm every save (local, ssh, agent) validates on the host that will run the unit and surfaces the exact generator diagnostic inline (clickable issue list, CodeMirror line markers, raw output preserved); Podman 4.x vs 5.x output shapes are pinned by fixture tests. For older agents without `POST …/validate` (404/405), the control plane visibly falls back to its own generator and annotates `warning: agent does not support host validation (upgrade agent)` — upgrade the agent image to restore host-generator validation.
 - Confirm remote logs and lifecycle work against a disposable unit.
 - Confirm remote update checks and pulls work only when the remote user's
   Podman permissions allow them.

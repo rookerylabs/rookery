@@ -75,8 +75,9 @@ and UI-managed settings, in `rookery.db`.
   `-agents pi=http://10.87.0.5:7666` (with a shared `-agent-token`) connects a
   `rookery-agent` that serves *every* scope on its host — system plus each
   rootless user — with full read/write parity: units, lifecycle, logs, live
-  stats, resources, host metrics, and GPUs. Quadlet files on the agent host
-  remain the source of truth.
+  stats, resources, host metrics, GPUs, and host-generator validation
+  (`POST /v1/units/{name}/validate` with read-only bind mounts of the
+  generator dirs). Quadlet files on the agent host remain the source of truth.
 - **Live resources** — the Networks, Volumes, and Images pages list the real
   podman objects in every scope's store (local rootful, local rootless, and
   agent hosts), each flagged managed (a Quadlet unit owns it) or unmanaged,

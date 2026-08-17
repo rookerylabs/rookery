@@ -36,6 +36,14 @@ GitHub release notes may include the full commit list.
 - Update-drift rows carry their node so they follow the node picker.
 - CodeMirror editor with Quadlet key autocompletion, Ctrl+S save, and
   unsaved-changes guards.
+- Validate-before-save now validates on the host that will run the unit
+  (local, ssh, and agent via `POST /v1/units/{name}/validate` with read-only
+  bind mounts of the generator dirs) and surfaces the exact generator
+  diagnostic inline: structured `issues` (line/col/message, temp-path stripped),
+  clickable issue list, CodeMirror line markers, and raw output preserved
+  (collapsed when issues exist). Podman 4.x and 5.x output shapes are pinned
+  by fixture tests; older agents without the endpoint visibly fall back to the
+  control plane's generator with an upgrade warning.
 
 ### Fixed
 
