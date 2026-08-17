@@ -1672,27 +1672,27 @@ function ValidationBlock({ validation, hints, onFocusLine }: { validation?: Vali
     <div className="validation" data-testid="validation-block">
       {validation && (
         <>
-          <pre className={`output ${validation.valid ? "ok" : "err"}`}>{header}</pre>
-          {hasIssues && (
-            <ul className="validation-issues" data-testid="validation-issues">
-              {issues.map((it, idx) => (
-                <li key={idx} className="validation-issue">
-                  <button className="validation-issue-btn" onClick={() => it.line && onFocusLine?.(it.line)} data-line={it.line || 0}>
-                    {it.line ? `Line ${it.line}${it.col ? `:${it.col}` : ""}` : "General"} — {it.message}
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
-          {validation.output && (
-            hasIssues ? (
-              <details className="validation-raw" open>
-                <summary>Raw output</summary>
-                <pre className="output">{validation.output}</pre>
-              </details>
-            ) : (
-              <pre className="output">{validation.output}</pre>
-            )
+          {hasIssues ? (
+            <>
+              <pre className={`output ${validation.valid ? "ok" : "err"}`}>{header}</pre>
+              <ul className="validation-issues" data-testid="validation-issues">
+                {issues.map((it, idx) => (
+                  <li key={idx} className="validation-issue">
+                    <button className="validation-issue-btn" onClick={() => it.line && onFocusLine?.(it.line)} data-line={it.line || 0}>
+                      {it.line ? `Line ${it.line}${it.col ? `:${it.col}` : ""}` : "General"} — {it.message}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+              {validation.output && (
+                <details className="validation-raw" open>
+                  <summary>Raw output</summary>
+                  <pre className={`output ${validation.valid ? "ok" : "err"}`}>{validation.output}</pre>
+                </details>
+              )}
+            </>
+          ) : (
+            <pre className={`output ${validation.valid ? "ok" : "err"}`}>{`${header}${validation.output ? `\n\n${validation.output}` : ""}`}</pre>
           )}
         </>
       )}

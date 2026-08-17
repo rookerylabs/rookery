@@ -32,7 +32,7 @@ async function assertNoOverflow(page: any) {
 // Mock server for unit detail + validation + save
 async function setupValidationRoutes(page: any, opts: { validateOutput: string; validateIssues?: any[]; putValid: boolean }) {
   const host = hostFixture();
-  const unitContent = "[Container]\nImage=docker.io/library/nginx:latest\nBogus=yes\nLine2\nLine3\nLine4\nLine5content\n";
+  const unitContent = "[Container]\nImage=docker.io/library/nginx:latest\nEnvironment=one\nEnvironment=two\nBogus=yes\n";
   // Specific handlers first (higher priority)
   await page.route("**/api/validate", async (route: any) => {
     const validation = {

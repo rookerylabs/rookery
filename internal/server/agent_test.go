@@ -722,7 +722,7 @@ func TestAgentValidateEndpoint(t *testing.T) {
 	ts := fakeAgent(t, "tok", nil)
 	defer ts.Close()
 	s := &Server{areas: []Area{agentArea(ts, "tok")}, validate: validStub}
-	r := httptest.NewRequest(http.MethodPost, "/api/validate", strings.NewReader(`{"scope":"pi.tobagin","name":"x.container","content":"hi"}`))
+	r := httptest.NewRequest(http.MethodPost, "/api/validate", strings.NewReader(`{"scope":"pi.tobagin","name":"x.container","content":"[Container]\nImage=x\n"}`))
 	r.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	s.handleValidate(w, r)
