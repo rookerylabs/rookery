@@ -21,6 +21,7 @@ type ValidationIssue struct {
 //   - podman ≥5.x: <dir>/<name>:<line>:<col>: <message>  (+ journal prefix)
 //   - podman ≥5.x without dir: <name>:<line>:<col>: <message>
 //   - podman 4.x: <name>: <message>  (+ journal prefix quadlet-generator[PID]:)
+//
 // Source-context / caret / summary lines are ignored.
 func ParseDiagnostics(name, output string) []ValidationIssue {
 	if name == "" || strings.TrimSpace(output) == "" {

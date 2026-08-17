@@ -48,7 +48,9 @@ func fakeAgentNoValidate(t *testing.T, token string, units []papi.Unit) *httptes
 		}
 		_ = json.NewEncoder(w).Encode(st)
 	}))
-	mux.HandleFunc("GET "+papi.PathUnitsPrefix+"{name}/file", guard(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("[Container]\nImage=example.com/" + r.PathValue("name") + "\n")) }))
+	mux.HandleFunc("GET "+papi.PathUnitsPrefix+"{name}/file", guard(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("[Container]\nImage=example.com/" + r.PathValue("name") + "\n"))
+	}))
 	mux.HandleFunc("GET "+papi.PathUnitsPrefix+"{name}/logs", guard(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("line one\nline two\n")) }))
 	mux.HandleFunc("PUT "+papi.PathUnitsPrefix+"{name}/file", guard(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)

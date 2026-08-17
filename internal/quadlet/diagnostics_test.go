@@ -46,8 +46,8 @@ func TestParseDiagnostics(t *testing.T) {
 			want:   []ValidationIssue{{Line: 3, Col: 2, Message: "Invalid key"}},
 		},
 		{
-			name: "multi-error with context and caret",
-			file: "a.container",
+			name:   "multi-error with context and caret",
+			file:   "a.container",
 			output: "/tmp/rookery-validate-xyz/a.container:2:1: Invalid key Foo\nContainer:\nFoo=bar\n^\na.container: Invalid key Bar",
 			want: []ValidationIssue{
 				{Line: 2, Col: 1, Message: "Invalid key Foo"},
