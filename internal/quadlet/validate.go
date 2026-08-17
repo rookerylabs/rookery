@@ -12,13 +12,14 @@ import (
 // a unit file. Validating with the host generator (not a vendored parser)
 // means Rookery always agrees with the Podman version actually running.
 type ValidationResult struct {
-	Available bool   `json:"available"` // generator binary found on this host
-	Valid     bool   `json:"valid"`
-	Output    string `json:"output"`
-	Generator string `json:"generator,omitempty"`
+	Available bool              `json:"available"` // generator binary found on this host
+	Valid     bool              `json:"valid"`
+	Output    string            `json:"output"`
+	Generator string            `json:"generator,omitempty"`
+	Issues    []ValidationIssue `json:"issues,omitempty"`
 }
 
-var generatorCandidates = []string{
+var GeneratorCandidates = []string{
 	"/usr/lib/systemd/system-generators/podman-system-generator",
 	"/usr/lib/systemd/user-generators/podman-user-generator",
 	"/usr/libexec/podman/quadlet",
@@ -28,7 +29,7 @@ var generatorCandidates = []string{
 // FindGenerator locates the Quadlet generator binary on this host, or
 // returns "" if Podman's generator is not installed.
 func FindGenerator() string {
-	for _, p := range generatorCandidates {
+	for _, p := range GeneratorCandidates {
 		if st, err := os.Stat(p); err == nil && !st.IsDir() {
 			return p
 		}
@@ -60,7 +61,8 @@ func Validate(ctx context.Context, userScope bool, fileName, content string) (Va
 	cmd := exec.CommandContext(ctx, gen, args...)
 	cmd.Env = append(os.Environ(), "QUADLET_UNIT_DIRS="+dir)
 	out, err := cmd.CombinedOutput()
-	res := ValidationResult{Available: true, Generator: gen, Output: strings.TrimSpace(string(out))}
+	output := strings.TrimSpace(string(out))
+	res := ValidationResult{Available: true, Generator: gen, Output: output, Issues: ParseDiagnostics(fileName, output)}
 	if err != nil {
 		if _, isExit := err.(*exec.ExitError); !isExit {
 			return res, err
