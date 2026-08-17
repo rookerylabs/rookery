@@ -143,10 +143,18 @@ export interface AuditEvent {
   createdAt?: string;
 }
 
+export interface ValidationIssue {
+  line?: number;
+  col?: number;
+  message: string;
+}
+
 export interface ValidationResult {
   available?: boolean;
   valid?: boolean;
   output?: string;
+  generator?: string;
+  issues?: ValidationIssue[];
 }
 
 export interface UpdateInfo {

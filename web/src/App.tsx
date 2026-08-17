@@ -6,8 +6,8 @@ import {
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
 import { bracketMatching, defaultHighlightStyle, foldGutter, indentOnInput, StreamLanguage, syntaxHighlighting } from "@codemirror/language";
 import { searchKeymap } from "@codemirror/search";
-import { EditorState, Extension } from "@codemirror/state";
-import { drawSelection, EditorView, highlightActiveLine, highlightActiveLineGutter, highlightSpecialChars, keymap, lineNumbers } from "@codemirror/view";
+import { Compartment, EditorState, Extension, RangeSetBuilder, StateEffect, StateField } from "@codemirror/state";
+import { Decoration, DecorationSet, drawSelection, EditorView, highlightActiveLine, highlightActiveLineGutter, highlightSpecialChars, keymap, lineNumbers, ViewPlugin, ViewUpdate } from "@codemirror/view";
 import {
   Activity,
   AlertTriangle,
@@ -80,6 +80,7 @@ import {
   Unit,
   UnitState,
   UpdateInfo,
+  ValidationIssue,
   ValidationResult,
 } from "./lib";
 
@@ -784,7 +785,28 @@ const unitFileLanguage = StreamLanguage.define({
   },
 });
 
-function CodeEditor({ value, onChange, readOnly, small, short, onSave }: { value: string; onChange: (value: string) => void; readOnly?: boolean; small?: boolean; short?: boolean; onSave?: () => void }) {
+const setHighlights = StateEffect.define<number[]>()
+const highlightMark = Decoration.line({ class: "cm-highlight-line" })
+const highlightField = StateField.define<DecorationSet>({
+  create() { return Decoration.none },
+  update(val, tr) {
+    for (const e of tr.effects) if (e.is(setHighlights)) {
+      if (!e.value.length) return Decoration.none
+      const b = new RangeSetBuilder<Decoration>()
+      for (const ln of e.value) {
+        if (ln < 1 || ln > tr.newDoc.lines) continue
+        const line = tr.newDoc.line(ln)
+        b.add(line.from, line.from, highlightMark)
+      }
+      return b.finish()
+    }
+    if (tr.docChanged) return val.map(tr.changes)
+    return val
+  },
+  provide: (f) => EditorView.decorations.from(f),
+})
+
+function CodeEditor({ value, onChange, readOnly, small, short, onSave, highlightLines, scrollToLine }: { value: string; onChange: (value: string) => void; readOnly?: boolean; small?: boolean; short?: boolean; onSave?: () => void; highlightLines?: number[]; scrollToLine?: number }) {
   const host = useRef<HTMLDivElement | null>(null);
   const view = useRef<EditorView | null>(null);
   const onChangeRef = useRef(onChange);
@@ -805,6 +827,7 @@ function CodeEditor({ value, onChange, readOnly, small, short, onSave }: { value
       autocompletion({ override: [quadletCompletions] }),
       highlightActiveLine(),
       highlightActiveLineGutter(),
+      highlightField,
       keymap.of([
         { key: "Mod-s", run: () => { onSaveRef.current?.(); return true; } },
         ...defaultKeymap,
@@ -820,6 +843,7 @@ function CodeEditor({ value, onChange, readOnly, small, short, onSave }: { value
       EditorState.readOnly.of(!!readOnly),
     ];
     view.current = new EditorView({ parent: host.current, state: EditorState.create({ doc: value, extensions }) });
+    if (highlightLines?.length) view.current.dispatch({ effects: setHighlights.of(highlightLines) });
     return () => {
       view.current?.destroy();
       view.current = null;
@@ -830,6 +854,19 @@ function CodeEditor({ value, onChange, readOnly, small, short, onSave }: { value
     if (!v || v.state.doc.toString() === value) return;
     v.dispatch({ changes: { from: 0, to: v.state.doc.length, insert: value } });
   }, [value]);
+  useEffect(() => {
+    const v = view.current;
+    if (!v) return;
+    v.dispatch({ effects: setHighlights.of(highlightLines || []) });
+  }, [highlightLines]);
+  useEffect(() => {
+    const v = view.current;
+    if (!v || !scrollToLine) return;
+    if (scrollToLine < 1 || scrollToLine > v.state.doc.lines) return;
+    const line = v.state.doc.line(scrollToLine);
+    v.dispatch({ selection: { anchor: line.from }, effects: EditorView.scrollIntoView(line.from, { y: "center" }) });
+    v.focus();
+  }, [scrollToLine]);
   return <div ref={host} className={`code-editor cm-editor-wrap ${small ? "small" : ""} ${short ? "short" : ""}`} />;
 }
 
@@ -1413,6 +1450,7 @@ function UnitDetail() {
       setValidation(body);
       if (status === 422) {
         toast("rejected by validator", true);
+        setTimeout(() => document.querySelector('[data-testid="validation-block"]')?.scrollIntoView({ behavior: "smooth", block: "center" }), 50);
         return;
       }
       setSavedContent(content);
@@ -1523,6 +1561,8 @@ function EditorTab({ unit, content, setContent, savedContent, validation, change
   const { auth } = useApiContext();
   const [restart, setRestart] = useState(false);
   const [review, setReview] = useState(false);
+  const [focusedLine, setFocusedLine] = useState<number | undefined>(undefined);
+  const highlightLines = useMemo(() => (validation?.validation?.issues || []).map((i) => i.line || 0).filter(Boolean) as number[], [validation]);
   const readOnly = auth.readOnly || unit.readOnly;
   useDirtyGuard(changed);
   useEffect(() => {
@@ -1556,8 +1596,8 @@ function EditorTab({ unit, content, setContent, savedContent, validation, change
           </select>
         )}
       </div>
-      <CodeEditor value={content} onChange={setContent} readOnly={readOnly} onSave={() => changed && setReview(true)} />
-      {validation && <ValidationBlock validation={validation.validation} hints={validation.hints || []} />}
+      <CodeEditor value={content} onChange={setContent} readOnly={readOnly} onSave={() => changed && setReview(true)} highlightLines={highlightLines} scrollToLine={focusedLine} />
+      {validation && <ValidationBlock validation={validation.validation} hints={validation.hints || []} onFocusLine={setFocusedLine} />}
       {review && (
         <div className="review-box">
           <div className="review-head"><b>Review changes</b><button className="btn icon-only" onClick={() => setReview(false)}><X size={16} /></button></div>
@@ -1569,10 +1609,38 @@ function EditorTab({ unit, content, setContent, savedContent, validation, change
   );
 }
 
-function ValidationBlock({ validation, hints }: { validation?: ValidationResult; hints: string[] }) {
+function ValidationBlock({ validation, hints, onFocusLine }: { validation?: ValidationResult; hints: string[]; onFocusLine?: (line: number) => void }) {
+  const issues = validation?.issues || [];
+  const hasIssues = issues.length > 0;
+  const header = validation ? (validation.available ? (validation.valid ? "valid" : "invalid") : "validator unavailable") : "";
   return (
-    <div className="validation">
-      {validation && <pre className={`output ${validation.valid ? "ok" : "err"}`}>{`${validation.available ? (validation.valid ? "valid" : "invalid") : "validator unavailable"}${validation.output ? `\n\n${validation.output}` : ""}`}</pre>}
+    <div className="validation" data-testid="validation-block">
+      {validation && (
+        <>
+          <pre className={`output ${validation.valid ? "ok" : "err"}`}>{header}</pre>
+          {hasIssues && (
+            <ul className="validation-issues" data-testid="validation-issues">
+              {issues.map((it, idx) => (
+                <li key={idx} className="validation-issue">
+                  <button className="validation-issue-btn" onClick={() => it.line && onFocusLine?.(it.line)} data-line={it.line || 0}>
+                    {it.line ? `Line ${it.line}${it.col ? `:${it.col}` : ""}` : "General"} — {it.message}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+          {validation.output && (
+            hasIssues ? (
+              <details className="validation-raw" open>
+                <summary>Raw output</summary>
+                <pre className="output">{validation.output}</pre>
+              </details>
+            ) : (
+              <pre className="output">{validation.output}</pre>
+            )
+          )}
+        </>
+      )}
       {hints.map((h) => <p key={h} className="banner banner-warn">{h}</p>)}
     </div>
   );
@@ -2210,6 +2278,8 @@ function NewUnitForm({ onCreated, initialKind }: { onCreated?: () => void; initi
   const [baseName, setBaseName] = useState("");
   const [content, setContent] = useState(TEMPLATES[startKind]);
   const [validation, setValidation] = useState<{ validation?: ValidationResult; hints?: string[] } | null>(null);
+  const [focusedLine, setFocusedLine] = useState<number | undefined>(undefined);
+  const highlightLines = useMemo(() => (validation?.validation?.issues || []).map((i) => i.line || 0).filter(Boolean) as number[], [validation]);
   const dirty = baseName.trim() !== "" || content !== TEMPLATES[kind];
   useDirtyGuard(dirty);
 
@@ -2237,6 +2307,7 @@ function NewUnitForm({ onCreated, initialKind }: { onCreated?: () => void; initi
       setValidation(body);
       if (status === 422) {
         toast("rejected by validator", true);
+        setTimeout(() => document.querySelector('[data-testid="validation-block"]')?.scrollIntoView({ behavior: "smooth", block: "center" }), 50);
         return;
       }
       toast(`created ${name}`);
@@ -2254,9 +2325,9 @@ function NewUnitForm({ onCreated, initialKind }: { onCreated?: () => void; initi
         <select className="input" value={kind} onChange={(e) => changeKind(e.target.value)}>{Object.keys(TEMPLATES).map((k) => <option key={k}>{k}</option>)}</select>
         <select className="input" value={scope} onChange={(e) => setScope(e.target.value)}>{scopes.map((s) => <option key={s}>{s}</option>)}</select>
       </div>
-      <CodeEditor value={content} onChange={setContent} />
+      <CodeEditor value={content} onChange={setContent} highlightLines={highlightLines} scrollToLine={focusedLine} />
       <button className="btn btn-accent" onClick={create}><Check size={16} /> Validate + create</button>
-      {validation && <ValidationBlock validation={validation.validation} hints={validation.hints || []} />}
+      {validation && <ValidationBlock validation={validation.validation} hints={validation.hints || []} onFocusLine={setFocusedLine} />}
     </>
   );
 }
@@ -2372,6 +2443,9 @@ function ImportResult({ unit, scope, sourceContainer = "" }: { unit: { name: str
   const [name, setName] = useState(unit.name);
   const [content, setContent] = useState(unit.content);
   const [status, setStatus] = useState<React.ReactNode>(null);
+  const [validation, setValidationState] = useState<{ validation?: ValidationResult; hints?: string[] } | null>(null);
+  const [focusedLine, setFocusedLine] = useState<number | undefined>(undefined);
+  const highlightLines = useMemo(() => (validation?.validation?.issues || []).map((i) => i.line || 0).filter(Boolean) as number[], [validation]);
   const [stopSource, setStopSource] = useState(false);
   const [startManaged, setStartManaged] = useState(true);
   const created = !!status;
@@ -2381,9 +2455,12 @@ function ImportResult({ unit, scope, sourceContainer = "" }: { unit: { name: str
     try {
       const { status: code, body } = await api<{ validation?: ValidationResult; hints?: string[] }>(`/api/units/${encodeURIComponent(scope)}/${encodeURIComponent(name)}`, { method: "PUT", body: JSON.stringify({ content }) });
       if (code === 422) {
-        setStatus(<ValidationBlock validation={body.validation} hints={body.hints || []} />);
+        setValidationState(body);
+        setStatus(<ValidationBlock validation={body.validation} hints={body.hints || []} onFocusLine={setFocusedLine} />);
+        setTimeout(() => document.querySelector('[data-testid="validation-block"]')?.scrollIntoView({ behavior: "smooth", block: "center" }), 50);
         return;
       }
+      setValidationState(null);
       if (adopt && stopSource && sourceContainer) {
         await api(`/api/import/containers/${encodeURIComponent(sourceContainer)}/stop`, { method: "POST", body: "{}" });
       }
@@ -2402,7 +2479,7 @@ function ImportResult({ unit, scope, sourceContainer = "" }: { unit: { name: str
       <div className="filterbar"><input className="input" value={name} onChange={(e) => setName(e.target.value)} /><button className="btn btn-accent" onClick={() => create(false)}><Plus size={16} /> Create</button>{sourceContainer && <button className="btn" onClick={() => create(true)}><Check size={16} /> Adopt</button>}{status}</div>
       {sourceContainer && <div className="action-row"><label className="check"><input type="checkbox" checked={stopSource} onChange={(e) => setStopSource(e.target.checked)} /> stop original container</label><label className="check"><input type="checkbox" checked={startManaged} onChange={(e) => setStartManaged(e.target.checked)} /> start managed unit</label></div>}
       {unit.warnings?.map((w) => <p className="banner banner-warn" key={w}>{w}</p>)}
-      <CodeEditor value={content} onChange={setContent} small />
+      <CodeEditor value={content} onChange={setContent} small highlightLines={highlightLines} scrollToLine={focusedLine} />
     </div>
   );
 }

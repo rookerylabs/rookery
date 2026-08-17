@@ -410,6 +410,15 @@ h2 { margin: 0; font-size: 13px; letter-spacing: .04em; text-transform: uppercas
 }
 .output.ok { border-color: rgba(46,160,67,.55); }
 .output.err { border-color: rgba(240,82,82,.55); }
+.validation { margin-top: 12px; }
+.validation-issues { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.validation-issue-btn { text-align: left; width: 100%; background: rgba(240,82,82,.08); border: 1px solid rgba(240,82,82,.25); border-radius: 6px; padding: 6px 10px; color: var(--text); cursor: pointer; font-family: var(--mono); font-size: 12px; word-break: break-word; overflow-wrap: anywhere; }
+.validation-issue-btn:hover { background: rgba(240,82,82,.15); border-color: rgba(240,82,82,.45); }
+.validation-raw { margin-top: 8px; }
+.validation-raw summary { cursor: pointer; color: var(--muted); font-size: 12px; list-style: revert; }
+.validation-raw pre { margin-top: 8px; }
+.cm-highlight-line { background: rgba(240,82,82,.18) !important; border-left: 3px solid var(--bad); }
+@media (max-width: 390px) { .validation-issues, .validation-raw, .output { max-width: 100%; overflow-wrap: anywhere; } }
 .logs-output { height: min(62vh, 560px); overflow: auto; }
 .logs-output mark { background: rgba(250, 204, 21, .45); color: inherit; border-radius: 2px; }
 .diff span { display: block; min-height: 1.4em; }
