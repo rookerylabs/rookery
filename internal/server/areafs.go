@@ -6,6 +6,7 @@ import (
 	"path"
 	"path/filepath"
 	"sort"
+	"strings"
 
 	"github.com/rookerylabs/rookery/internal/quadlet"
 	"github.com/rookerylabs/rookery/internal/rhost"
@@ -101,6 +102,27 @@ func discoverArea(ctx context.Context, area Area) ([]discovered, error) {
 // areaValidate dry-runs content through the Quadlet generator of the host
 // the unit will actually run on.
 func (s *Server) areaValidate(ctx context.Context, area Area, name, content string) (quadlet.ValidationResult, error) {
+	if area.ViaAgent() {
+		res, err := area.Agent.Validate(ctx, area.AgentScope, name, []byte(content))
+		if err != nil {
+			if strings.Contains(err.Error(), "404") || strings.Contains(err.Error(), "405") {
+				fb, fbErr := s.validate(ctx, !area.Scope.IsSystem(), name, content)
+				if fbErr != nil {
+					return quadlet.ValidationResult{}, fbErr
+				}
+				ann := "warning: agent does not support host validation (upgrade agent); validated on control plane's generator instead"
+				if fb.Output != "" {
+					fb.Output = fb.Output + "\n" + ann
+				} else {
+					fb.Output = ann
+				}
+				fb.Issues = quadlet.ParseDiagnostics(name, fb.Output)
+				return fb, nil
+			}
+			return quadlet.ValidationResult{}, err
+		}
+		return res, nil
+	}
 	if area.Remote() {
 		return rhost.ValidateRemote(ctx, area.Scope.SSH, !area.Scope.IsSystem(), name, content)
 	}

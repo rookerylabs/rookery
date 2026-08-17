@@ -20,6 +20,7 @@ import (
 	"time"
 
 	api "github.com/rookerylabs/rookery-agent-api"
+	"github.com/rookerylabs/rookery/internal/quadlet"
 )
 
 // Client talks to one rookery-agent (one host).
@@ -187,6 +188,26 @@ func (c *Client) WriteUnitFile(ctx context.Context, scope, name string, data []b
 func (c *Client) DeleteUnitFile(ctx context.Context, scope, name string) error {
 	_, err := c.raw(ctx, http.MethodDelete, scoped(api.UnitFileURL(name), scope), nil)
 	return err
+}
+
+// Validate dry-runs content through the agent host's own Quadlet generator.
+func (c *Client) Validate(ctx context.Context, scope, name string, content []byte) (quadlet.ValidationResult, error) {
+	path := scoped(api.UnitValidateURL(name), scope)
+	b, err := c.raw(ctx, http.MethodPost, path, content)
+	if err != nil {
+		return quadlet.ValidationResult{}, err
+	}
+	var res api.ValidateResult
+	if err := json.Unmarshal(b, &res); err != nil {
+		return quadlet.ValidationResult{}, err
+	}
+	return quadlet.ValidationResult{
+		Available: res.Available,
+		Valid:     res.Valid,
+		Output:    res.Output,
+		Generator: res.Generator,
+		Issues:    quadlet.ParseDiagnostics(name, res.Output),
+	}, nil
 }
 
 // Logs returns the journal tail for a unit in a scope.

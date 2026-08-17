@@ -52,7 +52,7 @@ QUADLET_UNIT_DIRS="$d" "$g" -dryrun%s 2>&1`,
 		// failing — neither is a verdict on the content. Anything else is
 		// the generator rejecting the unit.
 		if rerr, ok := err.(*Error); ok && !rerr.Transport() && rerr.ExitCode != 125 {
-			return quadlet.ValidationResult{Available: true, Valid: false, Output: output, Generator: "remote:" + target}, nil
+			return quadlet.ValidationResult{Available: true, Valid: false, Output: output, Generator: "remote:" + target, Issues: quadlet.ParseDiagnostics(name, output)}, nil
 		}
 		return quadlet.ValidationResult{}, err
 	}
@@ -63,5 +63,5 @@ QUADLET_UNIT_DIRS="$d" "$g" -dryrun%s 2>&1`,
 			Output:    "podman quadlet generator not found on " + target + "; skipping validation",
 		}, nil
 	}
-	return quadlet.ValidationResult{Available: true, Valid: true, Output: output, Generator: "remote:" + target}, nil
+	return quadlet.ValidationResult{Available: true, Valid: true, Output: output, Generator: "remote:" + target, Issues: quadlet.ParseDiagnostics(name, output)}, nil
 }

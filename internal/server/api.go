@@ -384,7 +384,7 @@ func (s *Server) handlePutUnit(w http.ResponseWriter, r *http.Request) {
 // remote host's enforcement state cheaply, and a wrong hint is worse than
 // none.
 func (s *Server) areaHints(area Area, content string) []string {
-	if area.Remote() {
+	if area.Remote() || area.ViaAgent() {
 		return nil
 	}
 	return s.selinuxHints(content)
@@ -429,7 +429,7 @@ func (s *Server) applySave(r *http.Request, area Area, name, path, content strin
 // selinuxHints flags unlabeled bind mounts, but only on hosts where that
 // will actually bite (SELinux enforcing).
 func (s *Server) selinuxHints(content string) []string {
-	if !s.selinux() {
+	if s.selinux == nil || !s.selinux() {
 		return nil
 	}
 	return quadlet.VolumeHints(content)

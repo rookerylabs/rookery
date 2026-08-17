@@ -16,6 +16,63 @@ import (
 	"github.com/rookerylabs/rookery/internal/systemd"
 )
 
+var fakeValidateResult *papi.ValidateResult
+
+func fakeAgentNoValidate(t *testing.T, token string, units []papi.Unit) *httptest.Server {
+	t.Helper()
+	mux := http.NewServeMux()
+	guard := func(h http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") != "Bearer "+token {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			h(w, r)
+		}
+	}
+	mux.HandleFunc("GET "+papi.PathScopes, guard(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(papi.HostInfo{Host: "pi", AgentVersion: "test", WireVersion: papi.Version, Scopes: []papi.Scope{{ID: "tobagin", Label: "tobagin", User: "tobagin", ContainersTotal: len(units)}}})
+	}))
+	mux.HandleFunc("GET "+papi.PathUnits, guard(func(w http.ResponseWriter, _ *http.Request) { _ = json.NewEncoder(w).Encode(units) }))
+	mux.HandleFunc("GET "+papi.PathContainers, guard(func(w http.ResponseWriter, _ *http.Request) {
+		cs := make([]papi.Container, 0, len(units))
+		for _, u := range units {
+			cs = append(cs, papi.Container{ID: u.Name, Names: []string{u.Name}, Labels: map[string]string{"PODMAN_SYSTEMD_UNIT": u.Service}})
+		}
+		_ = json.NewEncoder(w).Encode(cs)
+	}))
+	mux.HandleFunc("GET "+papi.PathStats, guard(func(w http.ResponseWriter, _ *http.Request) {
+		st := make([]papi.Stat, 0, len(units))
+		for _, u := range units {
+			st = append(st, papi.Stat{ID: u.Name, Name: u.Name, CPUPct: 5, MemBytes: 1 << 20})
+		}
+		_ = json.NewEncoder(w).Encode(st)
+	}))
+	mux.HandleFunc("GET "+papi.PathUnitsPrefix+"{name}/file", guard(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("[Container]\nImage=example.com/" + r.PathValue("name") + "\n")) }))
+	mux.HandleFunc("GET "+papi.PathUnitsPrefix+"{name}/logs", guard(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("line one\nline two\n")) }))
+	mux.HandleFunc("PUT "+papi.PathUnitsPrefix+"{name}/file", guard(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		gotWrite = written{name: r.PathValue("name"), content: string(b), scope: r.URL.Query().Get(papi.ScopeParam)}
+		_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+	}))
+	mux.HandleFunc("DELETE "+papi.PathUnitsPrefix+"{name}/file", guard(func(w http.ResponseWriter, r *http.Request) {
+		gotWrite = written{deleted: r.PathValue("name"), scope: r.URL.Query().Get(papi.ScopeParam)}
+		_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+	}))
+	mux.HandleFunc("POST "+papi.PathUnitsPrefix+"{name}/{action}", guard(func(w http.ResponseWriter, r *http.Request) {
+		if r.PathValue("action") == "validate" {
+			http.NotFound(w, r)
+			return
+		}
+		gotAction = recorded{name: r.PathValue("name"), action: r.PathValue("action"), scope: r.URL.Query().Get(papi.ScopeParam)}
+		_ = json.NewEncoder(w).Encode(papi.ActionResult{Unit: gotAction.name, Action: gotAction.action, OK: true})
+	}))
+	mux.HandleFunc("GET "+papi.PathMetrics, guard(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(papi.HostMetrics{Hostname: "pi", Kernel: "6.8.0", Load1: 1.23, Cores: 4, CPUPct: 42, MemTotalKB: 8000000, MemAvailKB: 4000000, UptimeSeconds: 12345, DiskTotalBytes: 100 << 30, DiskAvailBytes: 40 << 30, NetRxBytesSec: 1.5e6, NetTxBytesSec: 0.5e6})
+	}))
+	return httptest.NewServer(mux)
+}
+
 // fakeAgent serves the multi-scope rookery-agent API for one scope ("tobagin"),
 // so the connector can be exercised without a live podman.
 func fakeAgent(t *testing.T, token string, units []papi.Unit) *httptest.Server {
@@ -71,6 +128,13 @@ func fakeAgent(t *testing.T, token string, units []papi.Unit) *httptest.Server {
 	mux.HandleFunc("POST "+papi.PathUnitsPrefix+"{name}/{action}", guard(func(w http.ResponseWriter, r *http.Request) {
 		gotAction = recorded{name: r.PathValue("name"), action: r.PathValue("action"), scope: r.URL.Query().Get(papi.ScopeParam)}
 		_ = json.NewEncoder(w).Encode(papi.ActionResult{Unit: gotAction.name, Action: gotAction.action, OK: true})
+	}))
+	mux.HandleFunc("POST "+papi.PathUnitsPrefix+"{name}/validate", guard(func(w http.ResponseWriter, _ *http.Request) {
+		if fakeValidateResult != nil {
+			_ = json.NewEncoder(w).Encode(*fakeValidateResult)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(papi.ValidateResult{Available: true, Valid: true})
 	}))
 	mux.HandleFunc("GET "+papi.PathMetrics, guard(func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(papi.HostMetrics{
@@ -391,5 +455,119 @@ func TestAgentMetricsJSONTagParity(t *testing.T) {
 	}
 	if string(apiJSON) != string(hostJSON) {
 		t.Fatalf("JSON tag parity failed:\n api: %s\nhost: %s", apiJSON, hostJSON)
+	}
+}
+
+func TestAgentPutValidationReject(t *testing.T) {
+	fakeValidateResult = &papi.ValidateResult{Available: true, Valid: false, Output: "x.container: Invalid key Bogus in section Container"}
+	defer func() { fakeValidateResult = nil }()
+	ts := fakeAgent(t, "tok", nil)
+	defer ts.Close()
+	gotWrite = written{}
+	s := &Server{areas: []Area{agentArea(ts, "tok")}, validate: validStub}
+	r := httptest.NewRequest(http.MethodPut, "/x", strings.NewReader(`{"content":"[Container]\nImage=x\nBogus=yes\n"}`))
+	r.SetPathValue("scope", "pi.tobagin")
+	r.SetPathValue("name", "x.container")
+	w := httptest.NewRecorder()
+	s.handlePutUnit(w, r)
+	if w.Code != 422 {
+		t.Fatalf("status %d, body %s", w.Code, w.Body)
+	}
+	if !strings.Contains(w.Body.String(), "Invalid key Bogus") {
+		t.Fatalf("body missing diagnostic: %s", w.Body.String())
+	}
+	if gotWrite.name != "" {
+		t.Fatalf("write should not be forwarded, got %+v", gotWrite)
+	}
+}
+
+func TestAgentPutValidationAccept(t *testing.T) {
+	fakeValidateResult = &papi.ValidateResult{Available: true, Valid: true, Output: ""}
+	defer func() { fakeValidateResult = nil }()
+	ts := fakeAgent(t, "tok", nil)
+	defer ts.Close()
+	gotWrite = written{}
+	s := &Server{areas: []Area{agentArea(ts, "tok")}, validate: validStub}
+	r := httptest.NewRequest(http.MethodPut, "/x", strings.NewReader(`{"content":"[Container]\nImage=x\n"}`))
+	r.SetPathValue("scope", "pi.tobagin")
+	r.SetPathValue("name", "x.container")
+	w := httptest.NewRecorder()
+	s.handlePutUnit(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body %s", w.Code, w.Body)
+	}
+	if gotWrite.name != "x.container" {
+		t.Fatalf("write not forwarded: %+v", gotWrite)
+	}
+}
+
+func TestAgentPutFallbackOldAgent(t *testing.T) {
+	ts := fakeAgentNoValidate(t, "tok", nil)
+	defer ts.Close()
+	gotWrite = written{}
+	// control-plane validate stub returns valid; fallback should annotate.
+	s := &Server{areas: []Area{agentArea(ts, "tok")}, validate: validStub}
+	r := httptest.NewRequest(http.MethodPut, "/x", strings.NewReader(`{"content":"[Container]\nImage=x\n"}`))
+	r.SetPathValue("scope", "pi.tobagin")
+	r.SetPathValue("name", "x.container")
+	w := httptest.NewRecorder()
+	s.handlePutUnit(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body %s", w.Code, w.Body)
+	}
+	var body map[string]any
+	if err := json.NewDecoder(w.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	v, _ := body["validation"].(map[string]any)
+	out, _ := v["output"].(string)
+	if !strings.Contains(out, "upgrade agent") {
+		t.Fatalf("fallback annotation missing, output %q", out)
+	}
+	if gotWrite.name != "x.container" {
+		t.Fatalf("write not forwarded on fallback valid: %+v", gotWrite)
+	}
+}
+
+func TestAgentPutValidatorUnavailable(t *testing.T) {
+	fakeValidateResult = &papi.ValidateResult{Available: false, Valid: true, Output: "podman quadlet generator not found"}
+	defer func() { fakeValidateResult = nil }()
+	ts := fakeAgent(t, "tok", nil)
+	defer ts.Close()
+	gotWrite = written{}
+	s := &Server{areas: []Area{agentArea(ts, "tok")}, validate: validStub}
+	r := httptest.NewRequest(http.MethodPut, "/x", strings.NewReader(`{"content":"[Container]\nImage=x\n"}`))
+	r.SetPathValue("scope", "pi.tobagin")
+	r.SetPathValue("name", "x.container")
+	w := httptest.NewRecorder()
+	s.handlePutUnit(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body %s", w.Code, w.Body)
+	}
+	if gotWrite.name != "x.container" {
+		t.Fatalf("unavailable should still write, got %+v", gotWrite)
+	}
+}
+
+func TestAgentValidateEndpoint(t *testing.T) {
+	fakeValidateResult = &papi.ValidateResult{Available: true, Valid: false, Output: "x.container: bad"}
+	defer func() { fakeValidateResult = nil }()
+	ts := fakeAgent(t, "tok", nil)
+	defer ts.Close()
+	s := &Server{areas: []Area{agentArea(ts, "tok")}, validate: validStub}
+	r := httptest.NewRequest(http.MethodPost, "/api/validate", strings.NewReader(`{"scope":"pi.tobagin","name":"x.container","content":"hi"}`))
+	r.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	s.handleValidate(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d body %s", w.Code, w.Body)
+	}
+	var body map[string]any
+	if err := json.NewDecoder(w.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	v, _ := body["validation"].(map[string]any)
+	if v["output"] != "x.container: bad" {
+		t.Fatalf("validate output not from agent: %+v", body)
 	}
 }

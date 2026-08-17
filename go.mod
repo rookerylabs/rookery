@@ -19,3 +19,5 @@ require (
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.11.0 // indirect
 )
+
+replace github.com/rookerylabs/rookery-agent-api => /home/tobagin/Projects/Rookery/rookery-agent-api/.worktrees/sleek-shore

@@ -171,10 +171,11 @@ func (s *Server) handleAgentGetUnit(w http.ResponseWriter, r *http.Request, area
 	writeJSON(w, http.StatusOK, map[string]any{"unit": uj, "content": string(data)})
 }
 
-// handleAgentPutUnit saves a unit's contents through the agent: best-effort
-// validation on the control plane's generator (a syntax check; the agent's
-// own Podman may differ), then write + daemon-reload on the agent, then an
-// optional restart. No git history — the agent keeps none.
+// handleAgentPutUnit saves a unit's contents through the agent: validation
+// via the agent host's own generator (POST /v1/units/{name}/validate), falling
+// back visibly to the control plane's generator for older agents, then write
+// + daemon-reload on the agent, then an optional restart. No git history —
+// the agent keeps none.
 func (s *Server) handleAgentPutUnit(w http.ResponseWriter, r *http.Request, area Area) {
 	name := r.PathValue("name")
 	if err := quadlet.CheckName(name); err != nil {

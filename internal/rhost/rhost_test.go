@@ -134,6 +134,31 @@ func TestValidateRemoteNoGenerator(t *testing.T) {
 	}
 }
 
+func TestValidateRemoteReject(t *testing.T) {
+	InstallShim(t)
+	dir := t.TempDir()
+	gen := filepath.Join(dir, "fake-gen")
+	if err := os.WriteFile(gen, []byte("#!/bin/sh\necho \"/tmp/rookery-validate-xyz/x.container:5:4: Invalid key Bogus in section Container\"\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := GeneratorCandidates
+	GeneratorCandidates = []string{gen}
+	defer func() { GeneratorCandidates = old }()
+	res, err := ValidateRemote(context.Background(), "fake", false, "x.container", "[Container]\nImage=x\nBogus=yes\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Available != true || res.Valid != false {
+		t.Fatalf("result = %+v; want valid=false", res)
+	}
+	if len(res.Issues) != 1 || res.Issues[0].Line != 5 || res.Issues[0].Col != 4 {
+		t.Fatalf("issues = %+v, want line 5 col 4", res.Issues)
+	}
+	if res.Issues[0].Message != "Invalid key Bogus in section Container" {
+		t.Fatalf("message = %q", res.Issues[0].Message)
+	}
+}
+
 func TestTransportError(t *testing.T) {
 	// Exit 255 (what real ssh returns when it can't connect) must surface
 	// as a transport error, not a command verdict.
