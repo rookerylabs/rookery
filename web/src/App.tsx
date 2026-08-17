@@ -4,7 +4,7 @@ import {
   completionKeymap,
 } from "@codemirror/autocomplete";
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
-import { bracketMatching, defaultHighlightStyle, foldGutter, indentOnInput, StreamLanguage, syntaxHighlighting } from "@codemirror/language";
+import { bracketMatching, defaultHighlightStyle, foldGutter, indentOnInput, syntaxHighlighting } from "@codemirror/language";
 import { searchKeymap } from "@codemirror/search";
 import { Compartment, EditorState, Extension, RangeSetBuilder, StateEffect, StateField } from "@codemirror/state";
 import { Decoration, DecorationSet, drawSelection, EditorView, highlightActiveLine, highlightActiveLineGutter, highlightSpecialChars, keymap, lineNumbers, ViewPlugin, ViewUpdate } from "@codemirror/view";
@@ -58,6 +58,7 @@ import {
 import React, { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, Navigate, Route, Routes, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { defaultAuth, IMPORT_MODES, TEMPLATES } from "./constants";
+import { checkQuadletSyntax, unitFileLanguage } from "./quadlet-syntax";
 import { openChannel } from "./ws";
 import {
   AuthState,
@@ -774,16 +775,7 @@ function quadletCompletions(ctx: CompletionContext) {
   };
 }
 
-const unitFileLanguage = StreamLanguage.define({
-  token(stream) {
-    if (stream.sol() && stream.match(/^\s*[#;].*/)) return "comment";
-    if (stream.sol() && stream.match(/^\[[^\]]*\]\s*$/)) return "keyword";
-    if (stream.sol() && stream.match(/^[A-Za-z][\w.-]*(?=\s*=)/)) return "propertyName";
-    if (stream.match(/^=/)) return "operator";
-    stream.skipToEnd();
-    return null;
-  },
-});
+
 
 const setHighlights = StateEffect.define<number[]>()
 const highlightMark = Decoration.line({ class: "cm-highlight-line" })
@@ -1358,6 +1350,7 @@ function UnitDetail() {
   const [error, setError] = useState("");
   const [members, setMembers] = useState<Unit[]>([]);
   const [acting, setActing] = useState("");
+  const [conflict, setConflict] = useState(false);
   const cls = unit ? stateClass(unit) : "unknown";
   const dirtyRef = useRef(false);
   useEffect(() => {
@@ -1374,6 +1367,7 @@ function UnitDetail() {
         setSavedContent(body.content);
       }
       setError("");
+      setConflict(false);
       if (body.unit.kind === "pod") {
         const all = await api<{ units?: Unit[] }>("/api/units");
         setMembers((all.body.units || []).filter((u) => u.scope === scope && u.pod === name));
@@ -1454,12 +1448,36 @@ function UnitDetail() {
         return;
       }
       setSavedContent(content);
+      setConflict(false);
       (body.warnings || []).forEach((warning) => toast(warning, true));
       toast(`saved ${name} + daemon-reload`);
       load();
     } catch (e) {
-      toast((e as Error).message, true);
+      const msg = (e as Error).message;
+      if (msg.includes("409") || msg.toLowerCase().includes("changed on disk") || msg.toLowerCase().includes("changed on the agent")) {
+        setConflict(true);
+      }
+      toast(msg, true);
     }
+  }
+
+  async function rebasePreview(): Promise<boolean> {
+    try {
+      const { body } = await api<{ unit: Unit; content: string }>(`/api/units/${encodeURIComponent(scope)}/${encodeURIComponent(name)}`);
+      if (body.content !== savedContent) {
+        setSavedContent(body.content);
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  async function resolveConflict(): Promise<boolean> {
+    const changed = await rebasePreview();
+    setConflict(false);
+    return changed;
   }
 
   if (error) return <Page title="Unit not available"><p className="banner banner-error">{error}</p></Page>;
@@ -1496,6 +1514,9 @@ function UnitDetail() {
           changed={changed}
           onValidate={validate}
           onSave={save}
+          onPrepareReview={rebasePreview}
+          conflict={conflict}
+          onResolveConflict={resolveConflict}
         />
       )}
       {tab === "logs" && <LogsTab scope={scope} name={name} aggregateMembers={unit.kind === "pod"} />}
@@ -1548,7 +1569,7 @@ function OverviewTab({ unit, members }: { unit: Unit; members: Unit[] }) {
   );
 }
 
-function EditorTab({ unit, content, setContent, savedContent, validation, changed, onValidate, onSave }: {
+function EditorTab({ unit, content, setContent, savedContent, validation, changed, onValidate, onSave, onPrepareReview, conflict, onResolveConflict }: {
   unit: Unit;
   content: string;
   setContent: (v: string) => void;
@@ -1557,24 +1578,42 @@ function EditorTab({ unit, content, setContent, savedContent, validation, change
   changed: boolean;
   onValidate: () => void;
   onSave: (restart: boolean) => void;
+  onPrepareReview: () => Promise<boolean>;
+  conflict: boolean;
+  onResolveConflict: () => Promise<boolean>;
 }) {
   const { auth } = useApiContext();
   const [restart, setRestart] = useState(false);
   const [review, setReview] = useState(false);
   const [focusedLine, setFocusedLine] = useState<number | undefined>(undefined);
   const highlightLines = useMemo(() => (validation?.validation?.issues || []).map((i) => i.line || 0).filter(Boolean) as number[], [validation]);
+  const [diskChanged, setDiskChanged] = useState(false);
   const readOnly = auth.readOnly || unit.readOnly;
+  const syntaxIssues = useMemo(() => checkQuadletSyntax(content), [content]);
+  const hasSyntaxErrors = syntaxIssues.length > 0;
+  const saveDisabled = !changed || hasSyntaxErrors;
+  const saveTitle = hasSyntaxErrors ? `Fix syntax errors before saving: ${syntaxIssues[0].message}` : !changed ? "No changes to save" : "";
   useDirtyGuard(changed);
+  async function openReview() {
+    const changedOnDisk = await onPrepareReview();
+    setDiskChanged(changedOnDisk);
+    setReview(true);
+  }
+  async function resolveConflict() {
+    const changedOnDisk = await onResolveConflict();
+    setDiskChanged(changedOnDisk);
+    setReview(true);
+  }
   useEffect(() => {
     const onKey = (ev: KeyboardEvent) => {
       if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "s" && !readOnly) {
         ev.preventDefault();
-        if (changed) setReview(true);
+        if (changed && !hasSyntaxErrors) void openReview();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [changed, readOnly]);
+  }, [changed, readOnly, hasSyntaxErrors]);
   const gpuSnippets: Record<string, string[]> = {
     nvidia: ["AddDevice=nvidia.com/gpu=all"],
     vaapi: ["AddDevice=/dev/dri"],
@@ -1585,8 +1624,7 @@ function EditorTab({ unit, content, setContent, savedContent, validation, change
     <Panel title="Unit file" icon={SquarePen}>
       <div className="editor-actions">
         <button className="btn" onClick={onValidate}><Check size={16} /> Validate</button>
-        {!readOnly && <button className="btn btn-accent" disabled={!changed} onClick={() => setReview(true)}><Save size={16} /> Save + reload</button>}
-        {!readOnly && <label className="check"><input type="checkbox" checked={restart} onChange={(e) => setRestart(e.target.checked)} /> restart after save</label>}
+        {!readOnly && <button className="btn btn-accent" disabled={saveDisabled} title={saveTitle} aria-disabled={saveDisabled} onClick={() => void openReview()}><Save size={16} /> Save + reload</button>}
         {!readOnly && unit.kind === "container" && (
           <select className="input" defaultValue="" onChange={(e) => { const lines = gpuSnippets[e.target.value]; e.currentTarget.value = ""; if (lines) setContent(insertIntoSection(content, "Container", lines)); }}>
             <option value="">Add GPU...</option>
@@ -1596,13 +1634,27 @@ function EditorTab({ unit, content, setContent, savedContent, validation, change
           </select>
         )}
       </div>
-      <CodeEditor value={content} onChange={setContent} readOnly={readOnly} onSave={() => changed && setReview(true)} highlightLines={highlightLines} scrollToLine={focusedLine} />
+      <CodeEditor value={content} onChange={setContent} readOnly={readOnly} onSave={() => { if (changed && !hasSyntaxErrors) void openReview(); }} highlightLines={highlightLines} scrollToLine={focusedLine} />
+      {conflict && (
+        <div className="banner banner-error" style={{ marginTop: 12 }}>
+          <b>Conflict:</b> file changed on disk since this editor loaded it. Your edits are kept.
+          <button className="btn btn-sm" style={{ marginLeft: 12 }} onClick={() => void resolveConflict()}>Reload from disk (keep my edits)</button>
+        </div>
+      )}
+      {!readOnly && hasSyntaxErrors && (
+        <div className="validation syntax-errors" data-testid="syntax-errors">
+          <pre className="output err">{syntaxIssues.map((iss) => `line ${iss.line}: ${iss.message}`).join("\n")}</pre>
+        </div>
+      )}
       {validation && <ValidationBlock validation={validation.validation} hints={validation.hints || []} onFocusLine={setFocusedLine} />}
       {review && (
         <div className="review-box">
-          <div className="review-head"><b>Review changes</b><button className="btn icon-only" onClick={() => setReview(false)}><X size={16} /></button></div>
+          <div className="review-head"><b>Review changes</b><button className="btn icon-only" onClick={() => { setReview(false); setDiskChanged(false); }}><X size={16} /></button></div>
+          {diskChanged && <p className="banner banner-warn">Changed on disk — diff rebased to current file. Your edits are kept.</p>}
           <DiffView before={savedContent} after={content} />
-          <button className="btn btn-accent" onClick={() => { setReview(false); onSave(restart); }}>Confirm save + reload</button>
+          <p className="muted" style={{ marginTop: 8 }}>Apply sequence: write → daemon-reload{restart ? " → restart" : ""}</p>
+          <label className="check" style={{ marginTop: 8 }}><input type="checkbox" checked={restart} onChange={(e) => setRestart(e.target.checked)} /> restart after save</label>
+          <div style={{ marginTop: 10 }}><button className="btn btn-accent" onClick={() => { setReview(false); setDiskChanged(false); onSave(restart); }}>Confirm save + reload</button></div>
         </div>
       )}
     </Panel>
@@ -1612,7 +1664,10 @@ function EditorTab({ unit, content, setContent, savedContent, validation, change
 function ValidationBlock({ validation, hints, onFocusLine }: { validation?: ValidationResult; hints: string[]; onFocusLine?: (line: number) => void }) {
   const issues = validation?.issues || [];
   const hasIssues = issues.length > 0;
-  const header = validation ? (validation.available ? (validation.valid ? "valid" : "invalid") : "validator unavailable") : "";
+  const header = validation ? (() => {
+    const base = validation.available ? (validation.valid ? "valid" : "invalid") : "validator unavailable";
+    return validation.stage ? `${base} (${validation.stage})` : base;
+  })() : "";
   return (
     <div className="validation" data-testid="validation-block">
       {validation && (
@@ -2280,6 +2335,8 @@ function NewUnitForm({ onCreated, initialKind }: { onCreated?: () => void; initi
   const [validation, setValidation] = useState<{ validation?: ValidationResult; hints?: string[] } | null>(null);
   const [focusedLine, setFocusedLine] = useState<number | undefined>(undefined);
   const highlightLines = useMemo(() => (validation?.validation?.issues || []).map((i) => i.line || 0).filter(Boolean) as number[], [validation]);
+  const syntaxIssues = useMemo(() => checkQuadletSyntax(content), [content]);
+  const hasSyntaxErrors = syntaxIssues.length > 0;
   const dirty = baseName.trim() !== "" || content !== TEMPLATES[kind];
   useDirtyGuard(dirty);
 
@@ -2299,6 +2356,9 @@ function NewUnitForm({ onCreated, initialKind }: { onCreated?: () => void; initi
   async function create() {
     if (!baseName.trim()) {
       toast("name required", true);
+      return;
+    }
+    if (hasSyntaxErrors) {
       return;
     }
     const name = `${baseName.trim()}.${kind}`;
@@ -2326,7 +2386,12 @@ function NewUnitForm({ onCreated, initialKind }: { onCreated?: () => void; initi
         <select className="input" value={scope} onChange={(e) => setScope(e.target.value)}>{scopes.map((s) => <option key={s}>{s}</option>)}</select>
       </div>
       <CodeEditor value={content} onChange={setContent} highlightLines={highlightLines} scrollToLine={focusedLine} />
-      <button className="btn btn-accent" onClick={create}><Check size={16} /> Validate + create</button>
+      {hasSyntaxErrors && (
+        <div className="validation syntax-errors" data-testid="syntax-errors">
+          <pre className="output err">{syntaxIssues.map((iss) => `line ${iss.line}: ${iss.message}`).join("\n")}</pre>
+        </div>
+      )}
+      <button className="btn btn-accent" onClick={create} disabled={hasSyntaxErrors} title={hasSyntaxErrors ? `Fix syntax errors before creating: ${syntaxIssues[0].message}` : ""} aria-disabled={hasSyntaxErrors}><Check size={16} /> Validate + create</button>
       {validation && <ValidationBlock validation={validation.validation} hints={validation.hints || []} onFocusLine={setFocusedLine} />}
     </>
   );

@@ -55,6 +55,8 @@ Use a disposable workload first, not a production service.
 
 ## 4. Write-Path Pass
 
+Obviously-broken files are now blocked in the browser before any request, and server-side even when the host generator is missing (SSH + systemctl fallback unchanged — files on disk remain the truth).
+
 Run this only against a disposable unit such as `rookery-smoke.container`.
 
 - Create a new `.container` unit from the template.
@@ -63,6 +65,8 @@ Run this only against a disposable unit such as `rookery-smoke.container`.
 - Start, stop, restart, enable, and disable the disposable unit from Rookery.
 - Confirm the same lifecycle operations work from `systemctl`.
 - Edit the unit, preview the diff, save with restart, and confirm logs update.
+- Atomicity check: open the review dialog but close the browser before confirming; via SSH confirm the on-disk file is unchanged. After a save, confirm the file is never partial (atomic temp+rename).
+- Fallback check: if a save returns a warning (e.g., `daemon-reload` failed), complete the apply over SSH with `systemctl daemon-reload` and confirm the file and service state match the UI's view.
 - Delete the disposable unit and confirm the file is removed after
   `daemon-reload`.
 

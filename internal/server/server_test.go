@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	"github.com/rookerylabs/rookery/internal/appdb"
+	"github.com/rookerylabs/rookery/internal/gitstore"
 	"github.com/rookerylabs/rookery/internal/quadlet"
 	"github.com/rookerylabs/rookery/internal/rhost/rhosttest"
 	"github.com/rookerylabs/rookery/internal/systemd"
@@ -27,10 +28,16 @@ type fakeSystemd struct {
 	calls  []string
 	states map[string]systemd.UnitStatus
 	err    error
+	fail   map[string]error
 }
 
 func (f *fakeSystemd) record(op string, scope systemd.Scope, unit string) error {
 	f.calls = append(f.calls, fmt.Sprintf("%s %s %s", op, scope, unit))
+	if f.fail != nil {
+		if e, ok := f.fail[op]; ok {
+			return e
+		}
+	}
 	return f.err
 }
 
@@ -68,11 +75,11 @@ func (f *fakeSystemd) Status(_ context.Context, _ systemd.Scope, units []string)
 }
 
 func okValidator(_ context.Context, _ bool, _, _ string) (quadlet.ValidationResult, error) {
-	return quadlet.ValidationResult{Available: true, Valid: true, Output: "ok"}, nil
+	return quadlet.ValidationResult{Available: true, Valid: true, Output: "ok", Stage: "generator"}, nil
 }
 
 func rejectValidator(_ context.Context, _ bool, _, _ string) (quadlet.ValidationResult, error) {
-	return quadlet.ValidationResult{Available: true, Valid: false, Output: "bad key"}, nil
+	return quadlet.ValidationResult{Available: true, Valid: false, Output: "bad key", Stage: "generator"}, nil
 }
 
 func newTestServer(t *testing.T, validate ValidateFunc) (*Server, *fakeSystemd, string) {
@@ -813,6 +820,167 @@ func TestPutUnitWritesAndReloads(t *testing.T) {
 	}
 }
 
+func TestPutUnitOrderingReloadBeforeRestart(t *testing.T) {
+	srv, sysd, dir := newTestServer(t, okValidator)
+	content := "[Container]\nImage=docker.io/library/nginx:latest\n"
+	rec, _ := doJSON(t, srv, "PUT", "/api/units/system/web.container",
+		fmt.Sprintf(`{"content": %q, "restart": true}`, content))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+	}
+	if _, err := os.ReadFile(filepath.Join(dir, "web.container")); err != nil {
+		t.Fatalf("file not on disk: %v", err)
+	}
+	reloadIdx := -1
+	restartIdx := -1
+	for i, c := range sysd.calls {
+		if strings.HasPrefix(c, "daemon-reload") && reloadIdx == -1 {
+			reloadIdx = i
+		}
+		if strings.HasPrefix(c, "restart") && restartIdx == -1 {
+			restartIdx = i
+		}
+	}
+	if reloadIdx == -1 || restartIdx == -1 {
+		t.Fatalf("calls = %v, want daemon-reload and restart", sysd.calls)
+	}
+	if reloadIdx > restartIdx {
+		t.Errorf("ordering violation: daemon-reload at %d must be before restart at %d; calls=%v", reloadIdx, restartIdx, sysd.calls)
+	}
+	// Without restart, only reload should appear.
+	srv2, sysd2, _ := newTestServer(t, okValidator)
+	rec, _ = doJSON(t, srv2, "PUT", "/api/units/system/web.container",
+		fmt.Sprintf(`{"content": %q, "restart": false}`, content))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("no-restart status %d", rec.Code)
+	}
+	for _, c := range sysd2.calls {
+		if strings.HasPrefix(c, "restart") {
+			t.Errorf("restart issued without request: %v", sysd2.calls)
+		}
+	}
+	if len(sysd2.calls) == 0 || !strings.HasPrefix(sysd2.calls[0], "daemon-reload") {
+		t.Errorf("daemon-reload not first without restart: %v", sysd2.calls)
+	}
+}
+
+func TestPutUnitDaemonReloadFailureDegradesToWarning(t *testing.T) {
+	srv, sysd, dir := newTestServer(t, okValidator)
+	sysd.fail = map[string]error{"daemon-reload": fmt.Errorf("reload broke")}
+	content := "[Container]\nImage=docker.io/library/redis:7\n"
+	rec, body := doJSON(t, srv, "PUT", "/api/units/system/cache.container",
+		fmt.Sprintf(`{"content": %q}`, content))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+	}
+	warnings := body["warnings"].([]any)
+	found := false
+	for _, w := range warnings {
+		if strings.Contains(w.(string), "daemon-reload") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("warnings = %v, want daemon-reload entry", warnings)
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "cache.container"))
+	if err != nil || string(got) != content {
+		t.Fatalf("file not persisted after reload failure: %q %v", got, err)
+	}
+	if len(sysd.calls) == 0 || !strings.Contains(sysd.calls[0], "daemon-reload") {
+		t.Errorf("daemon-reload not recorded: %v", sysd.calls)
+	}
+}
+
+func TestPutUnitRestartFailureDegradesToWarning(t *testing.T) {
+	srv, sysd, dir := newTestServer(t, okValidator)
+	sysd.fail = map[string]error{"restart": fmt.Errorf("restart broke")}
+	content := "[Container]\nImage=docker.io/library/redis:7\n"
+	rec, body := doJSON(t, srv, "PUT", "/api/units/system/cache.container",
+		fmt.Sprintf(`{"content": %q, "restart": true}`, content))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+	}
+	warnings := body["warnings"].([]any)
+	found := false
+	for _, w := range warnings {
+		if strings.Contains(w.(string), "restart") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("warnings = %v, want restart entry", warnings)
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "cache.container"))
+	if err != nil || string(got) != content {
+		t.Fatalf("file not persisted after restart failure: %q %v", got, err)
+	}
+	hasReload, hasRestart := false, false
+	for _, c := range sysd.calls {
+		if strings.HasPrefix(c, "daemon-reload") {
+			hasReload = true
+		}
+		if strings.HasPrefix(c, "restart") {
+			hasRestart = true
+		}
+	}
+	if !hasReload || !hasRestart {
+		t.Errorf("calls = %v, want both daemon-reload and restart (restart warned)", sysd.calls)
+	}
+	// Ordering still holds even when restart fails.
+	reloadIdx, restartIdx := -1, -1
+	for i, c := range sysd.calls {
+		if strings.HasPrefix(c, "daemon-reload") && reloadIdx == -1 {
+			reloadIdx = i
+		}
+		if strings.HasPrefix(c, "restart") && restartIdx == -1 {
+			restartIdx = i
+		}
+	}
+	if reloadIdx > restartIdx {
+		t.Errorf("ordering violation under restart failure: %v", sysd.calls)
+	}
+}
+
+func TestPutUnitGitFailureDegradesToWarning(t *testing.T) {
+	dir := t.TempDir()
+	store, err := gitstore.Open(dir, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sysd := &fakeSystemd{states: map[string]systemd.UnitStatus{}}
+	srv := New(Options{
+		Areas:    []Area{{Label: "system", Scope: systemd.Scope{}, Dirs: []string{dir}, Git: store}},
+		Systemd:  sysd,
+		Validate: okValidator,
+		Version:  "test",
+	})
+	// Sabotage the git repo so CommitFile fails but the write still lands.
+	if err := os.RemoveAll(filepath.Join(dir, ".git")); err != nil {
+		t.Fatal(err)
+	}
+	content := "[Container]\nImage=docker.io/library/nginx:latest\n"
+	rec, body := doJSON(t, srv, "PUT", "/api/units/system/web.container",
+		fmt.Sprintf(`{"content": %q}`, content))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+	}
+	warnings := body["warnings"].([]any)
+	found := false
+	for _, w := range warnings {
+		if strings.Contains(strings.ToLower(w.(string)), "git") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("warnings = %v, want git entry", warnings)
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "web.container"))
+	if err != nil || string(got) != content {
+		t.Fatalf("file not persisted after git failure: %q %v", got, err)
+	}
+}
+
 func TestPutUnitValidationRejection(t *testing.T) {
 	srv, sysd, dir := newTestServer(t, rejectValidator)
 	rec, body := doJSON(t, srv, "PUT", "/api/units/system/bad.container", `{"content": "[Container]\n"}`)
@@ -957,6 +1125,85 @@ func TestValidateEndpoint(t *testing.T) {
 	}
 	if v := body["validation"].(map[string]any); v["valid"] != false {
 		t.Errorf("validation = %v", v)
+	}
+}
+
+func TestPutUnitSyntaxGate(t *testing.T) {
+	srv, sysd, dir := newTestServer(t, okValidator)
+	rec, body := doJSON(t, srv, "PUT", "/api/units/system/bad.container", `{"content": "[Container\nImage=nginx"}`)
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("syntax gate: status %d, want 422", rec.Code)
+	}
+	v := body["validation"].(map[string]any)
+	if v["valid"] != false {
+		t.Errorf("validation valid = %v, want false", v["valid"])
+	}
+	if v["stage"] != "syntax" {
+		t.Errorf("validation stage = %v, want syntax", v["stage"])
+	}
+	out, _ := v["output"].(string)
+	if !strings.Contains(strings.ToLower(out), "malformed") {
+		t.Errorf("validation output = %q, want malformed header", out)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "bad.container")); !os.IsNotExist(err) {
+		t.Error("rejected unit must not be written to disk")
+	}
+	if len(sysd.calls) != 0 {
+		t.Errorf("rejected unit must not touch systemd; calls = %v", sysd.calls)
+	}
+}
+
+func TestPutUnitSyntaxGateAllowsValid(t *testing.T) {
+	srv, sysd, dir := newTestServer(t, okValidator)
+	content := "[Container]\nImage=docker.io/library/nginx:latest\n"
+	rec, body := doJSON(t, srv, "PUT", "/api/units/system/web.container", fmt.Sprintf(`{"content": %q, "restart": false}`, content))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("valid content: status %d: %s", rec.Code, rec.Body.String())
+	}
+	if body["validation"] != nil {
+		if v, ok := body["validation"].(map[string]any); ok && v["valid"] == false {
+			t.Errorf("valid content rejected: %v", v)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "web.container")); err != nil {
+		t.Fatalf("valid unit not written: %v", err)
+	}
+	joined := strings.Join(sysd.calls, "; ")
+	if !strings.Contains(joined, "daemon-reload") {
+		t.Errorf("valid save must trigger daemon-reload; calls = %q", joined)
+	}
+}
+
+func TestValidateSyntaxGate(t *testing.T) {
+	srv, _, _ := newTestServer(t, okValidator)
+	rec, body := doJSON(t, srv, "POST", "/api/validate", `{"scope":"system","name":"x.container","content":"Image=nginx"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d", rec.Code)
+	}
+	v := body["validation"].(map[string]any)
+	if v["valid"] != false {
+		t.Errorf("validation = %v, want valid=false", v)
+	}
+	if v["stage"] != "syntax" {
+		t.Errorf("stage = %v, want syntax", v["stage"])
+	}
+	if !strings.Contains(strings.ToLower(v["output"].(string)), "outside") {
+		t.Errorf("output = %q, want outside of any section", v["output"])
+	}
+}
+
+func TestPutUnitGeneratorRejectionStage(t *testing.T) {
+	srv, _, _ := newTestServer(t, rejectValidator)
+	rec, body := doJSON(t, srv, "PUT", "/api/units/system/bad2.container", `{"content": "[Container]\nImage=nginx\n"}`)
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("status %d, want 422", rec.Code)
+	}
+	v := body["validation"].(map[string]any)
+	if v["valid"] != false {
+		t.Errorf("valid = %v, want false", v["valid"])
+	}
+	if v["stage"] != "generator" {
+		t.Errorf("stage = %v, want generator", v["stage"])
 	}
 }
 

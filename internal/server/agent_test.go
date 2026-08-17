@@ -132,6 +132,7 @@ func fakeAgent(t *testing.T, token string, units []papi.Unit) *httptest.Server {
 	mux.HandleFunc("PUT "+papi.PathUnitsPrefix+"{name}/file", guard(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
 		gotWrite = written{name: r.PathValue("name"), content: string(b), scope: r.URL.Query().Get(papi.ScopeParam)}
+		agentCalls = append(agentCalls, "write "+gotWrite.scope+" "+gotWrite.name)
 		_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
 	}))
 	mux.HandleFunc("DELETE "+papi.PathUnitsPrefix+"{name}/file", guard(func(w http.ResponseWriter, r *http.Request) {
@@ -139,7 +140,12 @@ func fakeAgent(t *testing.T, token string, units []papi.Unit) *httptest.Server {
 		_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
 	}))
 	mux.HandleFunc("POST "+papi.PathUnitsPrefix+"{name}/{action}", guard(func(w http.ResponseWriter, r *http.Request) {
+		if failAgentAction != nil {
+			http.Error(w, failAgentAction.Error(), http.StatusInternalServerError)
+			return
+		}
 		gotAction = recorded{name: r.PathValue("name"), action: r.PathValue("action"), scope: r.URL.Query().Get(papi.ScopeParam)}
+		agentCalls = append(agentCalls, "action "+gotAction.scope+" "+gotAction.name+" "+gotAction.action)
 		_ = json.NewEncoder(w).Encode(papi.ActionResult{Unit: gotAction.name, Action: gotAction.action, OK: true})
 	}))
 	mux.HandleFunc("POST "+papi.PathUnitsPrefix+"{name}/validate", guard(func(w http.ResponseWriter, _ *http.Request) {
@@ -172,8 +178,10 @@ type written struct{ name, content, deleted, scope string }
 type recorded struct{ name, action, scope string }
 
 var (
-	gotWrite  written
-	gotAction recorded
+	gotWrite        written
+	gotAction       recorded
+	agentCalls      []string
+	failAgentAction error
 )
 
 func validStub(context.Context, bool, string, string) (quadlet.ValidationResult, error) {
@@ -326,6 +334,7 @@ func TestPutUnitViaAgent(t *testing.T) {
 	ts := fakeAgent(t, "tok", nil)
 	defer ts.Close()
 	gotWrite = written{}
+	agentCalls = nil
 	s := &Server{areas: []Area{agentArea(ts, "tok")}, validate: validStub}
 
 	r := httptest.NewRequest(http.MethodPut, "/x", strings.NewReader(`{"content":"[Container]\nImage=example.com/web\n"}`))
@@ -339,6 +348,123 @@ func TestPutUnitViaAgent(t *testing.T) {
 	if gotWrite.name != "web.container" || gotWrite.scope != "tobagin" || !strings.Contains(gotWrite.content, "example.com/web") {
 		t.Errorf("agent did not receive scoped write: %+v", gotWrite)
 	}
+}
+
+func TestAgentPutUnitStaleBaseRejected(t *testing.T) {
+	ts := fakeAgent(t, "tok", nil)
+	defer ts.Close()
+	gotWrite = written{}
+	agentCalls = nil
+	s := &Server{areas: []Area{agentArea(ts, "tok")}, validate: validStub}
+	// Agent's current file is "[Container]\nImage=example.com/web.container\n"; send a stale base.
+	stale := "[Container]\nImage=example.com/old\n"
+	r := httptest.NewRequest(http.MethodPut, "/x", strings.NewReader(`{"content":"[Container]\nImage=example.com/new\n","baseContent":`+quoteJSON(stale)+`}`))
+	r.SetPathValue("scope", "pi.tobagin")
+	r.SetPathValue("name", "web.container")
+	w := httptest.NewRecorder()
+	s.handlePutUnit(w, r)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("stale agent save: status %d, want 409", w.Code)
+	}
+	if gotWrite.name != "" {
+		t.Errorf("stale save issued write: %+v", gotWrite)
+	}
+	if len(agentCalls) != 0 {
+		t.Errorf("stale save issued agent calls: %v", agentCalls)
+	}
+	if !strings.Contains(w.Body.String(), "changed on the agent") {
+		t.Errorf("body missing actionable message: %s", w.Body.String())
+	}
+	// Matching base succeeds.
+	gotWrite = written{}
+	agentCalls = nil
+	cur := "[Container]\nImage=example.com/web.container\n"
+	r2 := httptest.NewRequest(http.MethodPut, "/x", strings.NewReader(`{"content":"[Container]\nImage=example.com/new\n","baseContent":`+quoteJSON(cur)+`}`))
+	r2.SetPathValue("scope", "pi.tobagin")
+	r2.SetPathValue("name", "web.container")
+	w2 := httptest.NewRecorder()
+	s.handlePutUnit(w2, r2)
+	if w2.Code != http.StatusOK {
+		t.Fatalf("fresh agent save: status %d, body %s", w2.Code, w2.Body.String())
+	}
+	if gotWrite.name != "web.container" {
+		t.Errorf("fresh save did not write: %+v", gotWrite)
+	}
+}
+
+func TestAgentPutUnitOrderingWriteBeforeRestart(t *testing.T) {
+	ts := fakeAgent(t, "tok", nil)
+	defer ts.Close()
+	gotWrite = written{}
+	gotAction = recorded{}
+	agentCalls = nil
+	s := &Server{areas: []Area{agentArea(ts, "tok")}, validate: validStub}
+	r := httptest.NewRequest(http.MethodPut, "/x", strings.NewReader(`{"content":"[Container]\nImage=example.com/web\n","restart":true}`))
+	r.SetPathValue("scope", "pi.tobagin")
+	r.SetPathValue("name", "web.container")
+	w := httptest.NewRecorder()
+	s.handlePutUnit(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body %s", w.Code, w.Body)
+	}
+	if gotWrite.name != "web.container" || gotAction.action != "restart" {
+		t.Fatalf("want write then restart, got write=%+v action=%+v calls=%v", gotWrite, gotAction, agentCalls)
+	}
+	writeIdx, restartIdx := -1, -1
+	for i, c := range agentCalls {
+		if strings.HasPrefix(c, "write") && writeIdx == -1 {
+			writeIdx = i
+		}
+		if strings.Contains(c, "restart") && restartIdx == -1 {
+			restartIdx = i
+		}
+	}
+	if writeIdx == -1 || restartIdx == -1 {
+		t.Fatalf("calls = %v, want write and restart", agentCalls)
+	}
+	if writeIdx > restartIdx {
+		t.Errorf("ordering violation: write at %d after restart at %d; calls=%v", writeIdx, restartIdx, agentCalls)
+	}
+}
+
+func TestAgentRestartFailureDegradesToWarning(t *testing.T) {
+	ts := fakeAgent(t, "tok", nil)
+	defer ts.Close()
+	gotWrite = written{}
+	agentCalls = nil
+	failAgentAction = io.EOF
+	defer func() { failAgentAction = nil }()
+	s := &Server{areas: []Area{agentArea(ts, "tok")}, validate: validStub}
+	r := httptest.NewRequest(http.MethodPut, "/x", strings.NewReader(`{"content":"[Container]\nImage=example.com/web\n","restart":true}`))
+	r.SetPathValue("scope", "pi.tobagin")
+	r.SetPathValue("name", "web.container")
+	w := httptest.NewRecorder()
+	s.handlePutUnit(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body %s", w.Code, w.Body)
+	}
+	var body map[string]any
+	if err := json.NewDecoder(w.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	warnings, _ := body["warnings"].([]any)
+	found := false
+	for _, ww := range warnings {
+		if strings.Contains(strings.ToLower(ww.(string)), "restart") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("warnings = %v, want restart entry", warnings)
+	}
+	if gotWrite.name != "web.container" {
+		t.Errorf("write not persisted when restart failed: %+v", gotWrite)
+	}
+}
+
+func quoteJSON(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
 }
 
 func TestDeleteUnitViaAgent(t *testing.T) {

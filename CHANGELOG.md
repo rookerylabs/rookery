@@ -44,6 +44,7 @@ GitHub release notes may include the full commit list.
   (collapsed when issues exist). Podman 4.x and 5.x output shapes are pinned
   by fixture tests; older agents without the endpoint visibly fall back to the
   control plane's generator with an upgrade warning.
+- Safe apply: the editor's review dialog now diffs against a fresh disk read (rebase on concurrent edit with a "changed on disk" banner) and offers restart at the commit decision point (write → daemon-reload → restart). The atomic apply ordering and zero-loss fallback (reload/restart/git failure → file persisted + warning) are proven by automated tests across local, ssh-remote, and agent-backed areas, plus Playwright E2E on desktop and 390×844 mobile.
 
 ### Fixed
 

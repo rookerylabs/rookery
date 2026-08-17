@@ -16,6 +16,7 @@ type ValidationResult struct {
 	Valid     bool              `json:"valid"`
 	Output    string            `json:"output"`
 	Generator string            `json:"generator,omitempty"`
+	Stage     string            `json:"stage,omitempty"` // "syntax" or "generator"
 	Issues    []ValidationIssue `json:"issues,omitempty"`
 }
 
@@ -43,7 +44,7 @@ func FindGenerator() string {
 func Validate(ctx context.Context, userScope bool, fileName, content string) (ValidationResult, error) {
 	gen := FindGenerator()
 	if gen == "" {
-		return ValidationResult{Available: false, Valid: true, Output: "podman quadlet generator not found on this host; skipping validation"}, nil
+		return ValidationResult{Available: false, Valid: true, Output: "podman quadlet generator not found on this host; skipping validation", Stage: "generator"}, nil
 	}
 	dir, err := os.MkdirTemp("", "rookery-validate-*")
 	if err != nil {
@@ -61,8 +62,8 @@ func Validate(ctx context.Context, userScope bool, fileName, content string) (Va
 	cmd := exec.CommandContext(ctx, gen, args...)
 	cmd.Env = append(os.Environ(), "QUADLET_UNIT_DIRS="+dir)
 	out, err := cmd.CombinedOutput()
-	output := strings.TrimSpace(string(out))
-	res := ValidationResult{Available: true, Generator: gen, Output: output, Issues: ParseDiagnostics(fileName, output)}
+output := strings.TrimSpace(string(out))
+	res := ValidationResult{Available: true, Generator: gen, Output: output, Stage: "generator", Issues: ParseDiagnostics(fileName, output)}
 	if err != nil {
 		if _, isExit := err.(*exec.ExitError); !isExit {
 			return res, err

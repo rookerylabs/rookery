@@ -41,7 +41,7 @@ and UI-managed settings, in `rookery.db`.
   stopped), host metrics — CPU, memory, disk, network throughput — restart-loop and exit-code surfacing.
 - **Browser editor** — syntax highlighting, diff preview before every save,
   validation with the host's own `podman-system-generator --dryrun`, then
-  atomic write → `daemon-reload` → optional restart. SELinux hints for
+  atomic write → `daemon-reload` → optional restart; saves are blocked client- and server-side on structurally invalid content. SELinux hints for
   unlabeled bind mounts on enforcing hosts.
 - **Importer** — turn `podman run` commands, compose files, or already-running
   containers into Quadlet units; anything the converter has to guess about

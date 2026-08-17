@@ -17,7 +17,7 @@ names/colors; CodeMirror editor with Quadlet completion; validate-before-save
 now validates on the host that will run the unit (local + ssh + agent via
 `POST /v1/units/{name}/validate` with host-generator bind mounts) and surfaces
 the exact generator diagnostic inline (structured issues, clickable list,
-CodeMirror line markers, raw output preserved, Podman 4.x/5.x fixtures). Remaining agent
+CodeMirror line markers, raw output preserved, Podman 4.x/5.x fixtures); two-sided structural save gate (browser + areaValidate), extracted testable Quadlet tokenizer, editor e2e coverage (ROOK-005). Remaining agent
 gaps: heartbeat/last-seen, event streaming, agent-side dangling-image prune.
 
 Prioritized work list derived from a full code/PRD gap analysis (2026-07-09).
