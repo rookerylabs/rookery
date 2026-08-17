@@ -23,5 +23,9 @@ jobs:
           cache-dependency-path: web/package-lock.json
       - name: check
         run: make check
+      - name: e2e
+        run: |
+          npx --prefix web playwright install --with-deps chromium
+          make e2e
       - name: build (amd64 + arm64)
         run: make cross

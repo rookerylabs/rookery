@@ -7,6 +7,7 @@ GitHub release notes may include the full commit list.
 
 ### Added
 
+- WebSocket channel at `GET /api/ws` (JSON `hello`/`ping`/`pong` envelope, auth-gated via existing session/Bearer gate, 30s keepalive) as plumbing for later log/stats slices; SSE remains the current transport. Proven by Go handshake/protocol tests and a Playwright E2E that boots the real binary at 390×844, asserts no horizontal overflow and correct bottom-nav/sidebar visibility, and observes the live `hello` frame. Single-binary SPA serving is now regression-tested (`index.html` fallback and asset serving).
 - rookery-agent connector: `-agents alias=url` (with a shared `-agent-token`)
   connects a per-host agent that serves every scope on its host — system plus
   each rootless user — with full read/write parity: units, lifecycle, logs,

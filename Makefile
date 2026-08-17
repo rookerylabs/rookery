@@ -1,7 +1,7 @@
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS := -s -w -X main.version=$(VERSION)
 
-.PHONY: web build run test vet fmt check clean cross
+.PHONY: web build run test vet fmt check clean cross test-web e2e
 
 web:
 	npm --prefix web install
@@ -16,13 +16,19 @@ run: build
 test: web
 	go test ./...
 
+test-web:
+	npm --prefix web run test
+
 vet: web
 	go vet ./...
 
 fmt:
 	@out=$$(gofmt -l .); if [ -n "$$out" ]; then echo "gofmt needed:"; echo "$$out"; exit 1; fi
 
-check: web fmt vet test
+check: web fmt vet test test-web
+
+e2e:
+	npm --prefix web run test:e2e
 
 # Release binaries for the two architectures the PRD targets.
 cross: web

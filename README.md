@@ -282,7 +282,7 @@ for the release process.
 ## Architecture
 
 ```
-browser ──HTTP/SSE──▶ rookery (one static Go binary)
+browser ──HTTP/SSE/WS──▶ rookery (one static Go binary)
                         ├─ unit files   ~/.config/containers/systemd/, /etc/containers/systemd/
                         ├─ metadata     rookery.db (accounts + Rookery settings)
                         ├─ validation   podman-system-generator --dryrun (the host's own)
@@ -328,6 +328,7 @@ Design rules (from the [PRD](docs/PRD.md)):
 | `POST /api/units/bulk-action` | start/stop/restart a set of units with per-unit results |
 | `GET /api/stats` | one-shot per-container CPU/mem sample across scopes |
 | `GET /api/gpus` | GPU inventory: local, ssh remotes, and agent hosts |
+| `GET /api/ws` | WebSocket channel (`hello`/`ping` envelope, auth-gated, keepalive; plumbing for later log/stats streams — SSE remains the current transport) |
 | `GET /api/host` | metrics, Podman info, scopes |
 | `GET /api/resources` | live podman networks/volumes/images in every scope, with managed/used flags |
 | `GET /api/resources/inspect` | display fields + "used by" for one resource |
@@ -364,9 +365,10 @@ pulls, unused-image prune — works over ssh or through the agent.
 ## Development
 
 ```sh
-make check   # gofmt + go vet + go test
+make check   # gofmt + go vet + go test + web vitest (SPA serving, WS channel)
 make build   # static binary with version stamp
 make cross   # linux amd64 + arm64
+make e2e     # Playwright E2E: real binary, 390px mobile shell, live WS hello
 ```
 
 Go ≥ 1.25, Node.js 22 for the embedded web build. Status: **pre-alpha** —

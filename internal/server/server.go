@@ -332,6 +332,7 @@ func New(opts Options) *Server {
 	s.mux.HandleFunc("GET /api/resources/inspect", s.handleInspectResource)
 	s.mux.HandleFunc("GET /api/images/stale", s.handleStaleImages)
 	s.mux.HandleFunc("POST /api/images/prune", s.handlePruneImages)
+	s.mux.HandleFunc("GET /api/ws", s.handleWS)
 	s.mux.Handle("GET /", spaFallback(web.Files))
 	return s
 }

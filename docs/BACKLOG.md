@@ -340,7 +340,7 @@ poll and active↔failed transitions only.
 
 ## Explicitly not doing (YAGNI, revisit on demand)
 
-- Websockets — SSE + polling covers current needs.
+- Websockets — channel now exists at `GET /api/ws` (ROOK-001: `hello`/`ping` envelope, auth-gated, keepalive) as plumbing for later slices; migrating log/stats streams onto it remains backlog-driven — SSE is still the current transport.
 - Exec/attach terminal — violates the "all mutations through systemd" model.
 - Custom policy-rule builder — the three built-in checks + waivers are enough
   until users ask.

@@ -58,6 +58,7 @@ import {
 import React, { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, Navigate, Route, Routes, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { defaultAuth, IMPORT_MODES, TEMPLATES } from "./constants";
+import { openChannel } from "./ws";
 import {
   AuthState,
   AuditEvent,
@@ -191,6 +192,12 @@ export function App() {
     const id = window.setInterval(loadHost, 10000);
     return () => window.clearInterval(id);
   }, [auth.authenticated, auth.required, loadHost, loaded]);
+
+  useEffect(() => {
+    if (!loaded || (auth.required && !auth.authenticated)) return;
+    const ch = openChannel();
+    return () => ch.close();
+  }, [loaded, auth.required, auth.authenticated]);
 
   useEffect(() => {
     localStorage.setItem("rookery-theme", theme);

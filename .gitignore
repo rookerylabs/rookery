@@ -3,3 +3,5 @@
 /web/dist/
 /web/node_modules/
 *.tmp
+/web/test-results/
+/web/playwright-report/
