@@ -108,7 +108,7 @@ async function assertNoOverflow(page: any) {
 }
 
 test.describe("editor save review gate", () => {
-  test("desktop happy path — diff visible, confirm sends baseContent and restart", async ({ page }) => {
+  test("desktop happy path — diff visible, confirm sends baseContent and restart", async ({ page }, testInfo) => {
     await page.setViewportSize({ width: 1280, height: 800 });
     const contentA = "[Container]\nImage=docker.io/library/nginx:1.25\n";
     const contentC = "[Container]\nImage=docker.io/library/nginx:1.26\n";
@@ -151,7 +151,7 @@ test.describe("editor save review gate", () => {
     expect((captured as any).body.restart).toBe(true);
 
     // Screenshot for artifact (desktop)
-    await page.screenshot({ path: "/home/tobagin/tmp-go/rookery-review-desktop.png", fullPage: true });
+    await page.screenshot({ path: testInfo.outputPath("rookery-review-desktop.png"), fullPage: true });
     await assertNoOverflow(page);
   });
 
@@ -274,7 +274,7 @@ test.describe("editor save review gate", () => {
     await expect(page.locator("text=Reload from disk")).toBeVisible();
   });
 
-  test("mobile 390 review dialog readable, no overflow", async ({ page }) => {
+  test("mobile 390 review dialog readable, no overflow", async ({ page }, testInfo) => {
     await page.setViewportSize({ width: 390, height: 844 });
     const contentA = "[Container]\nImage=docker.io/library/nginx:1.25\n";
     const contentC = "[Container]\nImage=docker.io/library/nginx:1.26\n";
@@ -293,6 +293,6 @@ test.describe("editor save review gate", () => {
     await expect(page.locator(".review-box")).toBeVisible({ timeout: 5000 });
     await expect(page.locator(".review-box .diff")).toBeVisible();
     await assertNoOverflow(page);
-    await page.screenshot({ path: "/home/tobagin/tmp-go/rookery-review-mobile.png", fullPage: true });
+    await page.screenshot({ path: testInfo.outputPath("rookery-review-mobile.png"), fullPage: true });
   });
 });
