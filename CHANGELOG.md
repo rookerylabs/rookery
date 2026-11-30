@@ -5,8 +5,51 @@ GitHub release notes may include the full commit list.
 
 ## Unreleased
 
+## v0.2.0-alpha - 2026-11-30
+
 ### Added
 
+- **Real-time WebSocket event broadcasts (`/api/ws`)**: Rookery now broadcasts
+  `units.changed`, `resources.changed`, and `nodes.changed` envelopes to
+  connected clients so open browser tabs and companion apps refresh immediately
+  on mutations and failure transitions.
+- **Installable PWA (`web/`)**: Added `manifest.webmanifest`, PNG icons
+  (`192x192`, `512x512`, Apple touch icon), and a static-only service worker
+  (`sw.js`, never caching `/api/*` or `/metrics`).
+- **QR-code companion app pairing**: Minting a Bearer API token in Settings →
+  Tokens now displays a one-time client-side SVG QR code and `rookery://pair`
+  URI alongside the raw token.
+- **Zero-backend WebAssembly Quadlet converter (`cmd/quadlet-wasm`)**: `make wasm`
+  compiles Rookery's pure-Go `internal/convert` package to
+  `dist/quadlet-convert.wasm` + `dist/wasm_exec.js` for embedding on static
+  websites.
+- **API & companion documentation**: Published OpenAPI 3.1 contract
+  (`docs/openapi.yaml`) and website/licensing/companion architecture blueprint
+  (`docs/WEBSITE_COMPANION_ARCHITECTURE.md`).
+- **Security hardening**:
+  - Persisted a random per-instance 32-byte server secret in `rookery.db`
+    (`server_secrets`, schema v8) for share-link HMAC signing so OIDC-only
+    deployments never share a static key.
+  - Hardened OIDC SSO with S256 PKCE, cookie-bound state (Login CSRF defense),
+    strict `email_verified: true` requirement for local account linking and
+    `AdminUsers`, local-username collision prefixing, consistent JWKS refresh
+    filtering, EC `IsOnCurve` & RSA ≥ 2048-bit validation, and trusted-proxy
+    gating on `X-Forwarded-*` (`-trust-proxy-headers`).
+  - Added immediate session revocation on user deletion, role demotion, admin
+    password reset, and onboarding; per-IP login/password rate limiting; stdlib
+    `crypto/pbkdf2`; Go `http.CrossOriginProtection` CSRF checks; baseline HTTP
+    security headers (`CSP`, `X-Frame-Options`, `X-Content-Type-Options`,
+    `Referrer-Policy`, `Cache-Control: no-store`); and graceful shutdown with
+    `http.Server` timeouts and request body caps.
+  - Eliminated SSH option injection (`--` before target + `rhost.ValidateTarget`),
+    CLI flag injection (`--` in `systemctl` and remote `podman`, tightened
+    `quadlet.CheckName`), Podman libpod API path traversal, backup/restore SQL
+    column injection and gzip-bomb OOM (atomic `VACUUM INTO` snapshot + hardcoded
+    column allowlists), registry `WWW-Authenticate` SSRF/credential leaks, and
+    rootful user-directory symlink traversal (`os.OpenRoot`, `0600` unit files).
+  - Updated Go toolchain/deps (`go 1.26`, `modernc.org/sqlite v1.63.0`,
+    `rookery-agent-api v0.8.0`) and resolved all 8 npm security advisories
+    (`npm audit`: 0 vulnerabilities).
 - Dashboard host metrics strip now shows CPU, memory, disk, and network throughput (disk via `statvfs`, net via two-sample `/proc/net/dev` excluding loopback); ssh-remote and agent-backed nodes keep parity via `rookery-agent-api` v0.6.0 (`diskTotalBytes`/`diskAvailBytes`/`netRxBytesSec`/`netTxBytesSec`) delivered by the agent image rebuild (ghcr `latest`). Four-kind (` .container`/`.pod`/`.network`/`.volume`) systemctl parity is proven by `TestListUnitsFourKindSystemdParity` and `scripts/smoke-host.sh --url` comparing `/api/units` against `systemctl show`.
 - WebSocket channel at `GET /api/ws` (JSON `hello`/`ping`/`pong` envelope, auth-gated via existing session/Bearer gate, 30s keepalive) as plumbing for later log/stats slices; SSE remains the current transport. Proven by Go handshake/protocol tests and a Playwright E2E that boots the real binary at 390×844, asserts no horizontal overflow and correct bottom-nav/sidebar visibility, and observes the live `hello` frame. Single-binary SPA serving is now regression-tested (`index.html` fallback and asset serving).
 - rookery-agent connector: `-agents alias=url` (with a shared `-agent-token`)
@@ -49,6 +92,18 @@ GitHub release notes may include the full commit list.
 
 ### Fixed
 
+- Viewer accounts can now sign out cleanly (`POST /api/logout` no longer
+  returns `403 Forbidden`), and `GET /metrics` enforces mandatory first-login
+  onboarding.
+- Agent-backed scopes now route `POST /api/units/bulk-action` to the agent
+  (passing Quadlet unit names) instead of local `systemd`, and
+  `POST /api/units/{scope}/{name}/update` returns `400` cleanly instead of
+  panicking.
+- Web UI now defaults auth state fail-closed with an offline retry card, uses a
+  real class-based React Error Boundary, neutralizes CSV formula prefixes in
+  audit exports, validates hex node colors, strips `?share=` from the URL bar,
+  deduplicates polling via React Context, and avoids reopening log SSE streams
+  when toggling timestamps.
 - Agent-backed nodes no longer report themselves as the local node, which
   leaked the local host's GPUs onto them and mislabeled them in node pickers.
 - Local GPUs no longer leak onto remote nodes that report no metrics.
