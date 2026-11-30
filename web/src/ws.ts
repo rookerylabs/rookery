@@ -18,6 +18,89 @@ export type ChannelOptions = {
   maxConsecutiveFailures?: number;
 };
 
+export type WsRefreshCallbacks = {
+  onUnitsChanged?: () => void;
+  onResourcesChanged?: () => void;
+  onNodesChanged?: () => void;
+};
+
+const DEFAULT_REFRESH_DEBOUNCE_MS = 150;
+
+/**
+ * Debounces backend WebSocket change notifications so bursts of events collapse
+ * into a single refresh per domain.
+ * - `units.changed` -> units
+ * - `resources.changed` -> resources
+ * - `nodes.changed` -> units, resources, and nodes
+ */
+export function createEventDispatcher(
+  callbacks: WsRefreshCallbacks,
+  debounceMs = DEFAULT_REFRESH_DEBOUNCE_MS,
+): { handle(env: WsEnvelope): void; dispose(): void } {
+  let unitsTimer: ReturnType<typeof setTimeout> | null = null;
+  let resourcesTimer: ReturnType<typeof setTimeout> | null = null;
+  let nodesTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function scheduleUnits() {
+    if (!callbacks.onUnitsChanged) return;
+    if (unitsTimer) clearTimeout(unitsTimer);
+    unitsTimer = setTimeout(() => {
+      unitsTimer = null;
+      callbacks.onUnitsChanged?.();
+    }, debounceMs);
+  }
+
+  function scheduleResources() {
+    if (!callbacks.onResourcesChanged) return;
+    if (resourcesTimer) clearTimeout(resourcesTimer);
+    resourcesTimer = setTimeout(() => {
+      resourcesTimer = null;
+      callbacks.onResourcesChanged?.();
+    }, debounceMs);
+  }
+
+  function scheduleNodes() {
+    if (!callbacks.onNodesChanged) return;
+    if (nodesTimer) clearTimeout(nodesTimer);
+    nodesTimer = setTimeout(() => {
+      nodesTimer = null;
+      callbacks.onNodesChanged?.();
+    }, debounceMs);
+  }
+
+  return {
+    handle(env: WsEnvelope) {
+      switch (env.type) {
+        case "units.changed":
+          scheduleUnits();
+          break;
+        case "resources.changed":
+          scheduleResources();
+          break;
+        case "nodes.changed":
+          scheduleUnits();
+          scheduleResources();
+          scheduleNodes();
+          break;
+      }
+    },
+    dispose() {
+      if (unitsTimer) {
+        clearTimeout(unitsTimer);
+        unitsTimer = null;
+      }
+      if (resourcesTimer) {
+        clearTimeout(resourcesTimer);
+        resourcesTimer = null;
+      }
+      if (nodesTimer) {
+        clearTimeout(nodesTimer);
+        nodesTimer = null;
+      }
+    },
+  };
+}
+
 const MAX_BACKOFF_MS = 30000;
 const DEFAULT_MAX_CONSECUTIVE_FAILURES = 20;
 

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { openChannel, wsUrlFromLocation } from "./ws";
+import { createEventDispatcher, openChannel, wsUrlFromLocation } from "./ws";
 
 type StubSocket = {
   url: string;
@@ -198,5 +198,47 @@ describe("ws client", () => {
     vi.advanceTimersByTime(60000);
     expect(instances.length).toBe(3);
     ch.close();
+  });
+
+  it("debounces units.changed, resources.changed, and nodes.changed events", () => {
+    const onUnitsChanged = vi.fn();
+    const onResourcesChanged = vi.fn();
+    const onNodesChanged = vi.fn();
+    const dispatcher = createEventDispatcher({
+      onUnitsChanged,
+      onResourcesChanged,
+      onNodesChanged,
+    });
+
+    // Burst of units.changed collapses into one debounced call
+    dispatcher.handle({ type: "units.changed" });
+    vi.advanceTimersByTime(100);
+    dispatcher.handle({ type: "units.changed" });
+    vi.advanceTimersByTime(149);
+    expect(onUnitsChanged).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(onUnitsChanged).toHaveBeenCalledTimes(1);
+    expect(onResourcesChanged).not.toHaveBeenCalled();
+    expect(onNodesChanged).not.toHaveBeenCalled();
+
+    // resources.changed triggers only resources refresh
+    dispatcher.handle({ type: "resources.changed" });
+    vi.advanceTimersByTime(150);
+    expect(onResourcesChanged).toHaveBeenCalledTimes(1);
+    expect(onUnitsChanged).toHaveBeenCalledTimes(1);
+
+    // nodes.changed triggers units, resources, and nodes refreshes
+    dispatcher.handle({ type: "nodes.changed" });
+    vi.advanceTimersByTime(150);
+    expect(onUnitsChanged).toHaveBeenCalledTimes(2);
+    expect(onResourcesChanged).toHaveBeenCalledTimes(2);
+    expect(onNodesChanged).toHaveBeenCalledTimes(1);
+
+    // Unrelated events are ignored, and dispose cancels pending refreshes
+    dispatcher.handle({ type: "hello" });
+    dispatcher.handle({ type: "units.changed" });
+    dispatcher.dispose();
+    vi.advanceTimersByTime(500);
+    expect(onUnitsChanged).toHaveBeenCalledTimes(2);
   });
 });

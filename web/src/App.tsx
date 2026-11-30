@@ -16,6 +16,7 @@ import {
   ChevronLeft,
   CircleStop,
   Container,
+  Copy,
   Cpu,
   Download,
   Eye,
@@ -38,6 +39,7 @@ import {
   PanelLeftOpen,
   Play,
   Plus,
+  QrCode,
   RefreshCw,
   RotateCcw,
   Save,
@@ -79,7 +81,8 @@ import {
 } from "./api";
 import { defaultAuth, IMPORT_MODES, TEMPLATES } from "./constants";
 import { checkQuadletSyntax, unitFileLanguage } from "./quadlet-syntax";
-import { openChannel } from "./ws";
+import { buildPairingURI, encodeQRMatrix } from "./qr";
+import { createEventDispatcher, openChannel } from "./ws";
 import {
   AuthState,
   AuditEvent,
@@ -256,16 +259,6 @@ export function App() {
   }, [auth.authenticated, auth.required, authError, loadHost, loaded]);
 
   useEffect(() => {
-    if (!loaded || authError || (auth.required && !auth.authenticated)) return;
-    const ch = openChannel({
-      onAuthFailure: () => {
-        void loadAuth();
-      },
-    });
-    return () => ch.close();
-  }, [loaded, authError, auth.required, auth.authenticated, loadAuth]);
-
-  useEffect(() => {
     localStorage.setItem("rookery-theme", theme);
     document.documentElement.dataset.theme = theme;
   }, [theme]);
@@ -390,23 +383,53 @@ function Shell({ host, reloadAuth, theme, setTheme, children }: { host: HostInfo
   const [nodeColors, setNodeColors] = useState<Record<string, string>>({});
   const [nodeSel, setNodeSel] = useState(() => localStorage.getItem("rookery-node") || "");
   useEffect(() => { localStorage.setItem("rookery-node", nodeSel); }, [nodeSel]);
-  useEffect(() => {
-    api<{ nodes?: ManagedNode[]; license?: LicenseStatus }>("/api/nodes")
-      .then(({ body }) => {
-        const ns = body.nodes || [];
-        setNodes(ns);
-        setLicense(body.license || null);
-        setNodeColors(
-          Object.fromEntries(
-            ns
-              .filter((n) => !!n.color && HEX_COLOR_RE.test(n.color))
-              .map((n) => [n.id, n.color!]),
-          ),
-        );
-        setNodeSel((prev) => (prev && !ns.some((n) => n.id === prev) ? "" : prev));
-      })
-      .catch(() => undefined);
+  const loadNodes = useCallback(async () => {
+    try {
+      const { body } = await api<{ nodes?: ManagedNode[]; license?: LicenseStatus }>("/api/nodes");
+      const ns = body.nodes || [];
+      setNodes(ns);
+      setLicense(body.license || null);
+      setNodeColors(
+        Object.fromEntries(
+          ns
+            .filter((n) => !!n.color && HEX_COLOR_RE.test(n.color))
+            .map((n) => [n.id, n.color!]),
+        ),
+      );
+      setNodeSel((prev) => (prev && !ns.some((n) => n.id === prev) ? "" : prev));
+    } catch {
+      // Ignore transient node list errors; polling/events will retry.
+    }
   }, [api]);
+  useEffect(() => {
+    void loadNodes();
+  }, [loadNodes]);
+
+  const reloadUnits = unitsState.reload;
+  const reloadResources = resourcesState.reload;
+  useEffect(() => {
+    const dispatcher = createEventDispatcher({
+      onUnitsChanged: () => {
+        void reloadUnits();
+      },
+      onResourcesChanged: () => {
+        void reloadResources();
+      },
+      onNodesChanged: () => {
+        void loadNodes();
+      },
+    });
+    const ch = openChannel({
+      onMessage: (env) => dispatcher.handle(env),
+      onAuthFailure: () => {
+        void reloadAuth();
+      },
+    });
+    return () => {
+      dispatcher.dispose();
+      ch.close();
+    };
+  }, [reloadUnits, reloadResources, loadNodes, reloadAuth]);
   const atNodeLimit = !!license && !license.enterpriseAvailable && license.nodesRemaining <= 0;
   const navCounts = useMemo(() => {
     const c: Record<string, number> = {};
@@ -2898,6 +2921,24 @@ function AccountSettings() {
   );
 }
 
+function QRCode({ value, label = "Companion app pairing QR code" }: { value: string; label?: string }) {
+  const qr = useMemo(() => encodeQRMatrix(value), [value]);
+  return (
+    <svg
+      className="qr-svg"
+      viewBox={`0 0 ${qr.size} ${qr.size}`}
+      role="img"
+      aria-label={label}
+      shapeRendering="crispEdges"
+    >
+      <rect width={qr.size} height={qr.size} fill="#ffffff" />
+      {qr.rects.map((r) => (
+        <rect key={`${r.y}-${r.x}`} x={r.x} y={r.y} width={r.width} height={r.height} fill="#000000" />
+      ))}
+    </svg>
+  );
+}
+
 function TokensSettings() {
   const api = useApi();
   const { toast } = useApiContext();
@@ -2905,7 +2946,8 @@ function TokensSettings() {
   const [name, setName] = useState("");
   const [role, setRole] = useState("viewer");
   const [expiresAt, setExpiresAt] = useState("");
-  const [created, setCreated] = useState("");
+  const [created, setCreated] = useState<{ token: string; name: string; role: string } | null>(null);
+  const [showQR, setShowQR] = useState(true);
   const load = useCallback(async () => {
     const { body } = await api<{ tokens?: APIToken[] }>("/api/tokens");
     setTokens(body.tokens || []);
@@ -2913,8 +2955,15 @@ function TokensSettings() {
   useEffect(() => { load().catch((e) => toast((e as Error).message, true)); }, [load, toast]);
   async function create() {
     try {
-      const { body } = await api<{ token?: string }>("/api/tokens", { method: "POST", body: JSON.stringify({ name, role, expiresAt: expiresAt || undefined }) });
-      setCreated(body.token || "");
+      const createdName = name;
+      const createdRole = role;
+      const { body } = await api<{ token?: string }>("/api/tokens", { method: "POST", body: JSON.stringify({ name: createdName, role: createdRole, expiresAt: expiresAt || undefined }) });
+      if (body.token) {
+        setCreated({ token: body.token, name: createdName, role: createdRole });
+        setShowQR(true);
+      } else {
+        setCreated(null);
+      }
       setName("");
       setExpiresAt("");
       toast("token created");
@@ -2932,27 +2981,63 @@ function TokensSettings() {
       toast((e as Error).message, true);
     }
   }
+  const pairingURI = useMemo(
+    () => (created ? buildPairingURI(locationOrigin(), created.token, created.name, created.role) : ""),
+    [created],
+  );
   return (
     <>
       {created && (
         <div className="banner token-banner" role="status">
-          <span><b>New token:</b> <code>{created}</code></span>
-          <span className="action-row">
-            <button
-              type="button"
-              className="btn btn-sm"
-              onClick={() => {
-                navigator.clipboard.writeText(created)
-                  .then(() => toast("token copied"))
-                  .catch(() => toast("unable to copy token", true));
-              }}
-            >
-              <Check size={14} /> Copy
-            </button>
-            <button type="button" className="btn btn-sm btn-ghost" onClick={() => setCreated("")} aria-label="Dismiss token">
-              <X size={14} /> Dismiss
-            </button>
-          </span>
+          <div className="token-banner-top">
+            <span><b>New token ({created.name}):</b> <code>{created.token}</code></span>
+            <span className="action-row">
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => {
+                  navigator.clipboard.writeText(created.token)
+                    .then(() => toast("token copied"))
+                    .catch(() => toast("unable to copy token", true));
+                }}
+              >
+                <Copy size={14} /> Copy
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                aria-expanded={showQR}
+                onClick={() => setShowQR((v) => !v)}
+              >
+                <QrCode size={14} /> {showQR ? "Hide QR" : "Pair companion app"}
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => {
+                  navigator.clipboard.writeText(pairingURI)
+                    .then(() => toast("pairing URI copied"))
+                    .catch(() => toast("unable to copy pairing URI", true));
+                }}
+              >
+                <Copy size={14} /> Copy Pairing URI
+              </button>
+              <button type="button" className="btn btn-sm btn-ghost" onClick={() => setCreated(null)} aria-label="Dismiss token">
+                <X size={14} /> Dismiss
+              </button>
+            </span>
+          </div>
+          {showQR && (
+            <div className="token-qr-row">
+              <div className="token-qr-frame">
+                <QRCode value={pairingURI} />
+              </div>
+              <div className="token-qr-meta">
+                <div className="token-qr-title">Pair companion app</div>
+                <p className="muted">Shown once. Scan from a companion app or paste the Bearer token into automation.</p>
+              </div>
+            </div>
+          )}
         </div>
       )}
       <Panel title="API tokens" icon={KeyRound}>
