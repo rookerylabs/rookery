@@ -5,11 +5,15 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/rookerylabs/rookery/internal/appdb"
 	"github.com/rookerylabs/rookery/internal/userstore"
 )
+
+var tokenNameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
 
 func randomBearerToken() (string, error) {
 	buf := make([]byte, 32)
@@ -46,6 +50,11 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
+	req.Name = strings.TrimSpace(req.Name)
+	if !tokenNameRe.MatchString(req.Name) {
+		httpError(w, http.StatusBadRequest, "token name must start with alphanumeric and contain only letters, numbers, ., _, - (max 64 chars)")
+		return
+	}
 	if req.Role == "" {
 		req.Role = userstore.RoleViewer
 	}
@@ -58,6 +67,10 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		t, err := time.Parse(time.RFC3339, req.ExpiresAt)
 		if err != nil {
 			httpError(w, http.StatusBadRequest, "expiresAt must be RFC3339")
+			return
+		}
+		if !t.After(time.Now()) {
+			httpError(w, http.StatusBadRequest, "expiresAt must be in the future")
 			return
 		}
 		exp = t

@@ -139,22 +139,25 @@ func (s *Server) resolveForArea(ctx context.Context, area Area, image string) (s
 
 func authFilesForArea(area Area) []string {
 	var paths []string
-	if area.Remote() {
+	if area.Remote() || area.ViaAgent() {
+		return paths
+	}
+	if area.Scope.User != "" {
+		// For a local rootless user scope, ONLY read that user's own auth.json —
+		// never fall back to root's XDG_RUNTIME_DIR.
+		if area.UID > 0 {
+			paths = append(paths, filepath.Join(fmt.Sprintf("/run/user/%d", area.UID), "containers", "auth.json"))
+		}
+		if u, err := user.Lookup(area.Scope.User); err == nil && u.HomeDir != "" {
+			paths = append(paths, filepath.Join(u.HomeDir, ".config", "containers", "auth.json"))
+		}
 		return paths
 	}
 	if dir := os.Getenv("XDG_RUNTIME_DIR"); dir != "" {
 		paths = append(paths, filepath.Join(dir, "containers", "auth.json"))
 	}
-	home := ""
-	if area.Scope.User != "" {
-		if u, err := user.Lookup(area.Scope.User); err == nil {
-			home = u.HomeDir
-		}
-	} else if h, err := os.UserHomeDir(); err == nil {
-		home = h
-	}
-	if home != "" {
-		paths = append(paths, filepath.Join(home, ".config", "containers", "auth.json"))
+	if h, err := os.UserHomeDir(); err == nil && h != "" {
+		paths = append(paths, filepath.Join(h, ".config", "containers", "auth.json"))
 	}
 	return paths
 }
@@ -162,6 +165,10 @@ func authFilesForArea(area Area) []string {
 // handleUpdateUnit is the one-click follow-through: pull the unit's image
 // and restart its service so systemd brings up the new digest.
 func (s *Server) handleUpdateUnit(w http.ResponseWriter, r *http.Request) {
+	if area, ok := s.area(r.PathValue("scope")); ok && area.ViaAgent() {
+		httpError(w, http.StatusBadRequest, "image updates are not supported on agent scopes yet")
+		return
+	}
 	area, name, path, exists, ok := s.resolveUnit(w, r)
 	if !ok {
 		return
@@ -175,6 +182,7 @@ func (s *Server) handleUpdateUnit(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	s.audit(r, "unit.update", area.Label+"/"+name, map[string]any{"image": image, "warnings": warnings})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"pulled":   image,
 		"unit":     s.unitJSONFor(r, area, name, path),
@@ -242,6 +250,10 @@ func (s *Server) handleApplyUpdates(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(refs) == 0 {
 		httpError(w, http.StatusBadRequest, "no updates selected")
+		return
+	}
+	if len(refs) > 100 {
+		httpError(w, http.StatusBadRequest, "too many units in one batch (max 100)")
 		return
 	}
 	results := make([]updateApplyResult, len(refs))

@@ -5,15 +5,18 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"io/fs"
 	"log"
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rookerylabs/rookery/internal/agent"
+	"github.com/rookerylabs/rookery/internal/appdb"
 	"github.com/rookerylabs/rookery/internal/gitstore"
 	"github.com/rookerylabs/rookery/internal/gpu"
 	"github.com/rookerylabs/rookery/internal/oidc"
@@ -111,6 +114,9 @@ type Options struct {
 	// DisablePasswordLogin turns off /api/login for local accounts and the
 	// legacy single password. It is intended for OIDC-only deployments.
 	DisablePasswordLogin bool
+	// TrustProxyHeaders allows trusting X-Forwarded-Proto and X-Forwarded-Host
+	// from non-loopback reverse proxies.
+	TrustProxyHeaders bool
 	// OIDC enables browser SSO alongside local accounts.
 	OIDC *oidc.Client
 	// SessionTTL is the idle timeout for login sessions (sliding); zero
@@ -152,12 +158,19 @@ type Server struct {
 	password      string
 	users         *userstore.Store
 	noPassword    bool
+	trustProxy    bool
+	shareSecret   []byte
+	setupMu       sync.Mutex
+	loginLimiter  *authRateLimiter
+	crossOrigin   *http.CrossOriginProtection
+	wsConns       atomic.Int64
 	oidc          *oidc.Client
 	oidcStates    *oidcStates
 	selinux       func() bool
 	gpus          func(ctx context.Context) []gpu.Device
 	sess          *sessions
 	shareTTL      time.Duration
+	settingsMu    sync.RWMutex
 	settings      []SettingGroup
 	mux           *http.ServeMux
 	userPodsMu    sync.Mutex
@@ -225,6 +238,9 @@ func New(opts Options) *Server {
 		password:      opts.Password,
 		users:         opts.Users,
 		noPassword:    opts.DisablePasswordLogin,
+		trustProxy:    opts.TrustProxyHeaders,
+		loginLimiter:  newAuthRateLimiter(30, 5*time.Minute),
+		crossOrigin:   http.NewCrossOriginProtection(),
 		oidc:          opts.OIDC,
 		oidcStates:    newOIDCStates(),
 		selinux:       opts.SELinux,
@@ -268,6 +284,16 @@ func New(opts Options) *Server {
 	}
 	if s.users != nil {
 		s.sess.useDB(s.users.DB())
+		if sec, err := appdb.GetOrCreateServerSecret(s.users.DB(), "share_hmac"); err == nil && len(sec) >= 32 {
+			s.shareSecret = sec
+		}
+	}
+	if len(s.shareSecret) < 32 {
+		buf := make([]byte, 32)
+		if _, err := rand.Read(buf); err != nil {
+			panic(err)
+		}
+		s.shareSecret = buf
 	}
 	s.mux.HandleFunc("GET /api/auth", s.handleAuthStatus)
 	s.mux.HandleFunc("GET /metrics", s.handleMetrics)
@@ -355,17 +381,57 @@ func spaFallback(files fs.FS) http.Handler {
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Baseline HTTP security headers on every response.
+	h := w.Header()
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("X-Frame-Options", "DENY")
+	h.Set("Referrer-Policy", "no-referrer")
+	h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
+	if strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/metrics" {
+		h.Set("Cache-Control", "no-store")
+	}
+
+	// CSRF protection for browser-initiated mutating requests using cookie auth.
+	if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
+		if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
+			if err := s.crossOrigin.Check(r); err != nil {
+				httpError(w, http.StatusForbidden, "cross-origin request blocked")
+				return
+			}
+		}
+		// Bound request bodies globally (restore enforces its own stricter archive cap).
+		if r.URL.Path != "/api/restore" {
+			r.Body = http.MaxBytesReader(w, r.Body, 4<<20)
+		}
+	}
+
 	// A share link's first visit carries ?share=; persist it as a cookie so
-	// the SPA's API calls inherit the access.
+	// the SPA's API calls inherit the access, and redirect non-API page loads
+	// to strip the token from the browser URL bar and history.
 	if tok := r.URL.Query().Get("share"); tok != "" && s.authConfigured() && s.shareValid(tok) {
 		http.SetCookie(w, &http.Cookie{
 			Name: shareCookie, Value: tok, Path: "/",
-			HttpOnly: true, SameSite: http.SameSiteLaxMode, Secure: r.TLS != nil,
+			HttpOnly: true, SameSite: http.SameSiteLaxMode, Secure: s.isSecureRequest(r),
 		})
+		if r.Method == http.MethodGet && !strings.HasPrefix(r.URL.Path, "/api/") {
+			q := r.URL.Query()
+			q.Del("share")
+			target := r.URL.Path
+			if target == "" {
+				target = "/"
+			}
+			if enc := q.Encode(); enc != "" {
+				target += "?" + enc
+			}
+			http.Redirect(w, r, target, http.StatusFound)
+			return
+		}
 	}
 	if s.authRequired(r) {
 		sess, loggedIn := s.session(r)
 		switch {
+		case loggedIn && r.URL.Path == "/api/logout" && r.Method == http.MethodPost:
+			// Any logged-in account (admin or viewer) may log out.
 		case loggedIn && sess.role == userstore.RoleAdmin:
 			if s.users != nil && s.users.NeedsOnboarding(sess.user) &&
 				r.URL.Path != "/api/auth" && r.URL.Path != "/api/onboarding" && r.URL.Path != "/api/logout" {
@@ -374,6 +440,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			// full access
 		case loggedIn: // viewer account
+			if s.users != nil && s.users.NeedsOnboarding(sess.user) &&
+				r.URL.Path != "/api/auth" && r.URL.Path != "/api/onboarding" && r.URL.Path != "/api/logout" {
+				httpError(w, http.StatusForbidden, "complete first-login setup before using Rookery")
+				return
+			}
 			if r.URL.Path == "/api/me/password" && r.Method == http.MethodPost {
 				// Any real account may rotate its own password; share links cannot.
 			} else if !readOnlyAllowed(r) {

@@ -21,6 +21,7 @@ Options:
   --mutating      Run destructive lifecycle checks against a disposable unit
                   (rookery-smoke.*). Requires --url and a bearer token with
                   write access. The unit is created, exercised, and cleaned up.
+  --insecure      Skip TLS certificate verification (for self-signed dev certs).
   -h, --help      Show this help.
 EOF
 }
@@ -29,6 +30,7 @@ url=""
 scope="system"
 token=""
 mutating=0
+insecure=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -48,6 +50,10 @@ while [ "$#" -gt 0 ]; do
       mutating=1
       shift
       ;;
+    --insecure)
+      insecure=1
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -65,6 +71,7 @@ warn() { printf 'warn - %s\n' "$1"; }
 fail() { printf 'fail - %s\n' "$1" >&2; exit 1; }
 
 tmpdir="$(mktemp -d)"
+chmod 700 "$tmpdir"
 trap 'rm -rf "$tmpdir"' EXIT
 
 # Every deployed Rookery requires auth (fresh data dirs bootstrap an admin),
@@ -72,9 +79,16 @@ trap 'rm -rf "$tmpdir"' EXIT
 # check is skipped unless a bearer token is supplied here or via
 # ROOKERY_SMOKE_TOKEN. Viewer tokens suffice (read-only GET).
 token="${token:-${ROOKERY_SMOKE_TOKEN:-}}"
+curl_opts=(-sS)
+if [ "$insecure" -eq 1 ]; then
+  curl_opts+=(-k)
+fi
 curl_auth=()
 if [ -n "$token" ]; then
-  curl_auth=(-H "Authorization: Bearer $token")
+  # Pass auth via a 0600 curl config file so the bearer token does not appear in ps/cmdline.
+  curl_cfg="$tmpdir/curl-auth.cfg"
+  (umask 077; printf 'header = "Authorization: Bearer %s"\n' "$token" > "$curl_cfg")
+  curl_auth=(-K "$curl_cfg")
 fi
 
 have() {
@@ -150,7 +164,7 @@ if [ -n "$url" ]; then
   fi
 
   auth_body="$tmpdir/auth.json"
-  auth_status="$(curl -ksS -o "$auth_body" -w '%{http_code}' "$url/api/auth" || true)"
+  auth_status="$(curl "${curl_opts[@]}" -o "$auth_body" -w '%{http_code}' "$url/api/auth" || true)"
   case "$auth_status" in
     200)
       pass "$url/api/auth returned 200"
@@ -167,7 +181,7 @@ if [ -n "$url" ]; then
   esac
 
   units_body="$tmpdir/units.json"
-  units_status="$(curl -ksS "${curl_auth[@]}" -o "$units_body" -w '%{http_code}' "$url/api/units" || true)"
+  units_status="$(curl "${curl_opts[@]}" "${curl_auth[@]}" -o "$units_body" -w '%{http_code}' "$url/api/units" || true)"
   case "$units_status" in
     200)
       pass "$url/api/units returned 200"
@@ -225,26 +239,25 @@ PY
         parity_failed=0
         while IFS="$(printf '\t')" read -r svc scopeKind scopeUser apiActive apiSub apiLoad; do
           [ -z "$svc" ] && continue
-          if ! printf '%s' "$svc" | grep -Eq '^[A-Za-z0-9_.@:\-]+$'; then
+          if ! printf '%s' "$svc" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9_.@:\-]*$'; then
             warn "parity check: skipping invalid service name $svc"
             continue
           fi
-          systemctl_args=""
+          systemctl_args=()
           if [ "$scopeKind" = "rootless" ]; then
             current_user="$(id -un 2>/dev/null || true)"
             if [ -n "$scopeUser" ] && [ "$scopeUser" != "$current_user" ]; then
-              if printf '%s' "$scopeUser" | grep -Eq '^[A-Za-z0-9_.-]+$'; then
-                systemctl_args="--user --machine $scopeUser@.host"
+              if printf '%s' "$scopeUser" | grep -Eq '^[A-Za-z_][A-Za-z0-9_.-]*$'; then
+                systemctl_args=(--user --machine "$scopeUser@.host")
               else
                 warn "parity check: skipping invalid scopeUser $scopeUser for $svc"
                 continue
               fi
             else
-              systemctl_args="--user"
+              systemctl_args=(--user)
             fi
           fi
-          # shellcheck disable=SC2086
-          show_out="$(systemctl $systemctl_args show "$svc" --property=ActiveState,SubState,LoadState 2>/dev/null || true)"
+          show_out="$(systemctl "${systemctl_args[@]}" show --property=ActiveState,SubState,LoadState -- "$svc" 2>/dev/null || true)"
           sysActive="$(printf '%s' "$show_out" | sed -n 's/^ActiveState=//p')"
           sysSub="$(printf '%s' "$show_out" | sed -n 's/^SubState=//p')"
           sysLoad="$(printf '%s' "$show_out" | sed -n 's/^LoadState=//p')"
@@ -253,7 +266,7 @@ PY
           else
             # Allow one re-fetch to tolerate a transitioning unit.
             units_body2="$tmpdir/units2.json"
-            curl -ksS "${curl_auth[@]}" -o "$units_body2" "$url/api/units" >/dev/null 2>&1 || true
+            curl "${curl_opts[@]}" "${curl_auth[@]}" -o "$units_body2" "$url/api/units" >/dev/null 2>&1 || true
             if have python3; then
               apiActive2="$(python3 - "$units_body2" "$svc" <<'PY2'
 import json, sys
@@ -334,21 +347,21 @@ if [ "$mutating" -eq 1 ]; then
 
   api_action() {
     local name="$1" action="$2"
-    curl -ksS "${curl_auth[@]}" -H "Content-Type: application/json" -X POST -d "{\"action\":\"$action\"}" "$url/api/units/$scope/$name/action" -o "$tmpdir/action.json" -w '%{http_code}' 2>/dev/null
+    curl "${curl_opts[@]}" "${curl_auth[@]}" -H "Content-Type: application/json" -X POST -d "{\"action\":\"$action\"}" "$url/api/units/$scope/$name/action" -o "$tmpdir/action.json" -w '%{http_code}' 2>/dev/null
   }
   api_put() {
     local name="$1" content="$2"
     local esc
     esc=$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$content")
-    curl -ksS "${curl_auth[@]}" -H "Content-Type: application/json" -X PUT -d "{\"content\":$esc}" "$url/api/units/$scope/$name" -o "$tmpdir/put.json" -w '%{http_code}' 2>/dev/null
+    curl "${curl_opts[@]}" "${curl_auth[@]}" -H "Content-Type: application/json" -X PUT -d "{\"content\":$esc}" "$url/api/units/$scope/$name" -o "$tmpdir/put.json" -w '%{http_code}' 2>/dev/null
   }
   api_delete() {
     local name="$1"
-    curl -ksS "${curl_auth[@]}" -X DELETE "$url/api/units/$scope/$name" -o "$tmpdir/delete.json" -w '%{http_code}' 2>/dev/null
+    curl "${curl_opts[@]}" "${curl_auth[@]}" -X DELETE "$url/api/units/$scope/$name" -o "$tmpdir/delete.json" -w '%{http_code}' 2>/dev/null
   }
   api_get_unit() {
     local name="$1"
-    curl -ksS "${curl_auth[@]}" "$url/api/units/$scope/$name" -o "$tmpdir/get.json" -w '%{http_code}' 2>/dev/null
+    curl "${curl_opts[@]}" "${curl_auth[@]}" "$url/api/units/$scope/$name" -o "$tmpdir/get.json" -w '%{http_code}' 2>/dev/null
   }
   # want is a comma-separated list of accepted states: `systemctl stop` of a
   # Quadlet container whose PID 1 ignores SIGTERM ends failed (podman
@@ -414,7 +427,7 @@ Exec=sleep infinity
     gen_wants_dir="/run/user/$(id -u)/systemd/generator/default.target.wants"
     # If Rookery reports scopeUser for this scope, prefer that; fetch via API
     units_tmp="$tmpdir/units_scope.json"
-    curl -ksS "${curl_auth[@]}" -o "$units_tmp" "$url/api/units" >/dev/null 2>&1 || true
+    curl "${curl_opts[@]}" "${curl_auth[@]}" -o "$units_tmp" "$url/api/units" >/dev/null 2>&1 || true
     detected_user=$(python3 - "$units_tmp" "$scope" <<'PYU'
 import json,sys
 path,scope=sys.argv[1],sys.argv[2]
@@ -428,8 +441,11 @@ except: pass
 PYU
 )
     if [ -n "$detected_user" ]; then
-      persistent_wants_dir="/home/$detected_user/.config/systemd/user/default.target.wants"
-      # If running as different user, systemctl --user --machine needed, but we try --user first
+      if printf '%s' "$detected_user" | grep -Eq '^[A-Za-z_][A-Za-z0-9_.-]*$'; then
+        persistent_wants_dir="/home/$detected_user/.config/systemd/user/default.target.wants"
+      else
+        fail "refusing invalid detected scopeUser from API: $detected_user"
+      fi
     fi
   fi
 

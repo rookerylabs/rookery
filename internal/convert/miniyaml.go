@@ -17,9 +17,12 @@ type yamlLine struct {
 	no     int
 }
 
+const maxYAMLDepth = 64
+
 type yamlParser struct {
 	lines []yamlLine
 	pos   int
+	depth int
 }
 
 func parseYAML(src string) (any, error) {
@@ -77,6 +80,11 @@ func stripComment(s string) string {
 }
 
 func (p *yamlParser) block(minIndent int) (any, error) {
+	if p.depth >= maxYAMLDepth {
+		return nil, fmt.Errorf("yaml nesting exceeds maximum depth (%d)", maxYAMLDepth)
+	}
+	p.depth++
+	defer func() { p.depth-- }()
 	if p.pos >= len(p.lines) || p.lines[p.pos].indent < minIndent {
 		return nil, nil
 	}

@@ -10,7 +10,21 @@ After=network-online.target
 [Service]
 ExecStart=/usr/local/bin/rookery
 Restart=on-failure
-# Rookery binds 127.0.0.1 by default; put a reverse proxy with auth in front
+RestartSec=5s
+UMask=0077
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+# Rookery binds 127.0.0.1 by default; put a TLS reverse proxy with auth in front
 # before exposing it. Manage users' rootless quadlets with e.g.:
 #   Environment=ROOKERY_USERS=alice,bob
 

@@ -12,11 +12,14 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
+	"os/signal"
 	"os/user"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	api "github.com/rookerylabs/rookery-agent-api"
@@ -72,6 +75,8 @@ func main() {
 		"lifetime of read-only share links")
 	auditRetention := flag.Duration("audit-retention", envDurationOr("ROOKERY_AUDIT_RETENTION", 0),
 		"prune audit events older than this on startup; 0 keeps everything")
+	trustProxyHeaders := flag.Bool("trust-proxy-headers", envBoolOr("ROOKERY_TRUST_PROXY_HEADERS", false),
+		"trust X-Forwarded-Proto and X-Forwarded-Host from non-loopback reverse proxies")
 	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
 	flagSet := visitedFlags()
@@ -85,6 +90,11 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	// Scrub secrets from process environment after reading so child processes
+	// cannot inherit them even if a library uses os.Environ().
+	_ = os.Unsetenv("ROOKERY_PASSWORD")
+	_ = os.Unsetenv("ROOKERY_AGENT_TOKEN")
+	_ = os.Unsetenv("ROOKERY_OIDC_CLIENT_SECRET")
 	effectiveDataDir := resolveDataDir(*dataDir)
 	accounts, err := userstore.Open(filepath.Join(effectiveDataDir, "users.json"))
 	if err != nil {
@@ -191,11 +201,16 @@ func main() {
 		Password:             password,
 		Users:                accounts,
 		DisablePasswordLogin: *disablePasswordLogin,
+		TrustProxyHeaders:    *trustProxyHeaders,
 		OIDC:                 oidcClient,
 		SessionTTL:           *sessionTTL,
 		ShareTTL:             *shareTTL,
 		Settings:             buildSettings(effectiveDataDir, accounts.Path(), *listen, *users, *remotes, *alerts, *gitFlag, *sessionTTL, *disablePasswordLogin, *oidcIssuer, *oidcClientID, *oidcRedirectURL, *oidcName, *oidcAdmins, *oidcAdminGroups, *oidcDefaultRole, flagSet, dbApplied),
 	})
+
+	runCtx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopSignals()
+	defer accounts.DB().Close()
 
 	if *alerts != "" {
 		notifier, err := alert.Parse(*alerts)
@@ -203,19 +218,18 @@ func main() {
 			log.Fatal(err)
 		}
 		sendAlert := func(title, msg string) {
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			ctx, cancel := context.WithTimeout(runCtx, 15*time.Second)
 			defer cancel()
 			notifier.Send(ctx, title, msg)
 		}
 		srv.SetAlertTest(func(ctx context.Context) error {
-			notifier.Send(ctx, "Rookery: test notification", "Alert delivery is configured.")
-			return nil
+			return notifier.SendErr(ctx, "Rookery: test notification", "Alert delivery is configured.")
 		})
-		go srv.WatchFailuresWithCooldown(context.Background(), *alertInterval, *alertCooldown, sendAlert)
-		log.Printf("failure alerts enabled (%s, interval %s, cooldown %s)", *alerts, *alertInterval, *alertCooldown)
+		go srv.WatchFailuresWithCooldown(runCtx, *alertInterval, *alertCooldown, sendAlert)
+		log.Printf("failure alerts enabled (%s, interval %s, cooldown %s)", alert.RedactSpec(*alerts), *alertInterval, *alertCooldown)
 	}
 
-	retryPendingAgents(srv, pendingAgents)
+	retryPendingAgents(runCtx, srv, pendingAgents)
 
 	labels := make([]string, len(areas))
 	for i, a := range areas {
@@ -225,7 +239,30 @@ func main() {
 	if !isLoopback(*listen) {
 		log.Printf("WARNING: %s is not loopback and Rookery speaks plain HTTP — put a TLS reverse proxy in front before exposing it", *listen)
 	}
-	log.Fatal(http.ListenAndServe(*listen, srv))
+	httpSrv := &http.Server{
+		Addr:              *listen,
+		Handler:           srv,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- httpSrv.ListenAndServe()
+	}()
+	select {
+	case err := <-errCh:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatal(err)
+		}
+	case <-runCtx.Done():
+		log.Printf("shutting down rookery...")
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+			log.Printf("shutdown error: %v", err)
+		}
+	}
 }
 
 // detectAreas picks which Quadlet trees this instance manages: rootful
@@ -555,24 +592,29 @@ func agentAreas(spec, token string) ([]server.Area, []pendingAgent, error) {
 		if entry == "" {
 			continue
 		}
-		alias, url, ok := strings.Cut(entry, "=")
-		if !ok || alias == "" || url == "" {
+		alias, rawURL, ok := strings.Cut(entry, "=")
+		if !ok || alias == "" || rawURL == "" {
 			return nil, nil, fmt.Errorf("-agents: entry %q must be alias=url", entry)
 		}
 		if token == "" {
 			return nil, nil, fmt.Errorf("-agents: %s needs a token (set -agent-token or ROOKERY_AGENT_TOKEN)", alias)
 		}
-		cli := agent.New(url, token)
+		if u, err := url.Parse(rawURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return nil, nil, fmt.Errorf("-agents: %s has invalid URL %q", alias, rawURL)
+		} else if u.Scheme == "http" && !isLoopback(u.Host) {
+			log.Printf("WARNING: agent %s (%s) uses plaintext HTTP over a non-loopback address — bearer token will travel unencrypted unless on a private tunnel (WireGuard/Tailscale)", alias, rawURL)
+		}
+		cli := agent.New(rawURL, token)
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		info, err := cli.Scopes(ctx)
 		cancel()
 		if err != nil {
-			log.Printf("WARNING: agent %s (%s) unreachable, will keep retrying: %v", alias, url, err)
-			pending = append(pending, pendingAgent{alias: alias, url: url, cli: cli})
+			log.Printf("WARNING: agent %s (%s) unreachable, will keep retrying: %v", alias, rawURL, err)
+			pending = append(pending, pendingAgent{alias: alias, url: rawURL, cli: cli})
 			continue
 		}
 		areas = append(areas, areasForAgent(alias, cli, info)...)
-		log.Printf("agent %s: %s (%d scopes: %s)", alias, url, len(info.Scopes), scopeLabels(info.Scopes))
+		log.Printf("agent %s: %s (%d scopes: %s)", alias, rawURL, len(info.Scopes), scopeLabels(info.Scopes))
 	}
 	return areas, pending, nil
 }
@@ -600,13 +642,19 @@ func areasForAgent(alias string, cli *agent.Client, info api.HostInfo) []server.
 
 // retryPendingAgents probes each startup-unreachable agent every 30s and
 // registers its areas on the running server once it answers.
-func retryPendingAgents(srv *server.Server, pending []pendingAgent) {
+func retryPendingAgents(ctx context.Context, srv *server.Server, pending []pendingAgent) {
 	for _, p := range pending {
 		go func(p pendingAgent) {
+			ticker := time.NewTicker(30 * time.Second)
+			defer ticker.Stop()
 			for {
-				time.Sleep(30 * time.Second)
-				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-				info, err := p.cli.Scopes(ctx)
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+				}
+				probeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+				info, err := p.cli.Scopes(probeCtx)
 				cancel()
 				if err != nil {
 					continue
@@ -680,11 +728,12 @@ func loadPassword(file string) (string, error) {
 }
 
 func isLoopback(listen string) bool {
-	host, _, err := net.SplitHostPort(listen)
-	if err != nil {
-		return false
+	host := listen
+	if h, _, err := net.SplitHostPort(listen); err == nil {
+		host = h
 	}
-	if host == "localhost" {
+	host = strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(host), "["), "]")
+	if strings.EqualFold(host, "localhost") {
 		return true
 	}
 	ip := net.ParseIP(host)

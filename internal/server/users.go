@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 
 	"github.com/rookerylabs/rookery/internal/userstore"
 )
@@ -58,12 +59,14 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 	if !s.usersAvailable(w) {
 		return
 	}
-	if err := s.users.Delete(r.PathValue("name")); err != nil {
+	name := r.PathValue("name")
+	if err := s.users.Delete(name); err != nil {
 		httpError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	s.audit(r, "user.delete", r.PathValue("name"), nil)
-	writeJSON(w, http.StatusOK, map[string]any{"deleted": r.PathValue("name")})
+	s.sess.revokeUser(name, "")
+	s.audit(r, "user.delete", name, nil)
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": name})
 }
 
 func (s *Server) handlePatchUser(w http.ResponseWriter, r *http.Request) {
@@ -78,9 +81,10 @@ func (s *Server) handlePatchUser(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	current, ok := s.users.Get(r.PathValue("name"))
+	name := r.PathValue("name")
+	current, ok := s.users.Get(name)
 	if !ok {
-		httpError(w, http.StatusBadRequest, "no such user "+r.PathValue("name"))
+		httpError(w, http.StatusBadRequest, "no such user "+name)
 		return
 	}
 	if req.Role == "" {
@@ -90,12 +94,15 @@ func (s *Server) handlePatchUser(w http.ResponseWriter, r *http.Request) {
 	if req.Email != nil {
 		email = *req.Email
 	}
-	if err := s.users.Update(r.PathValue("name"), email, req.Role); err != nil {
+	if err := s.users.Update(name, email, req.Role); err != nil {
 		httpError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	s.audit(r, "user.update", r.PathValue("name"), map[string]any{"role": req.Role, "emailSet": email != ""})
-	writeJSON(w, http.StatusOK, map[string]any{"updated": r.PathValue("name")})
+	if req.Role != current.Role {
+		s.sess.revokeUser(name, "")
+	}
+	s.audit(r, "user.update", name, map[string]any{"role": req.Role, "emailSet": email != ""})
+	writeJSON(w, http.StatusOK, map[string]any{"updated": name})
 }
 
 func (s *Server) handleSetUserPassword(w http.ResponseWriter, r *http.Request) {
@@ -109,12 +116,14 @@ func (s *Server) handleSetUserPassword(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	if err := s.users.SetPassword(r.PathValue("name"), req.Password); err != nil {
+	name := r.PathValue("name")
+	if err := s.users.SetPassword(name, req.Password); err != nil {
 		httpError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	s.audit(r, "user.password", r.PathValue("name"), nil)
-	writeJSON(w, http.StatusOK, map[string]any{"updated": r.PathValue("name")})
+	s.sess.revokeUser(name, "")
+	s.audit(r, "user.password", name, nil)
+	writeJSON(w, http.StatusOK, map[string]any{"updated": name})
 }
 
 func (s *Server) handleChangeMyPassword(w http.ResponseWriter, r *http.Request) {
@@ -126,6 +135,15 @@ func (s *Server) handleChangeMyPassword(w http.ResponseWriter, r *http.Request) 
 		httpError(w, http.StatusUnauthorized, "authentication required")
 		return
 	}
+	if strings.HasPrefix(sess.user, "token:") {
+		httpError(w, http.StatusForbidden, "API tokens cannot change user passwords")
+		return
+	}
+	ip := clientIP(r)
+	if !s.loginLimiter.allow("pw:" + ip) {
+		httpError(w, http.StatusTooManyRequests, "too many password change attempts; try again later")
+		return
+	}
 	var req struct {
 		CurrentPassword string `json:"currentPassword"`
 		NewPassword     string `json:"newPassword"`
@@ -135,6 +153,7 @@ func (s *Server) handleChangeMyPassword(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if _, valid := s.users.VerifyUser(sess.user, req.CurrentPassword); !valid {
+		s.loginLimiter.recordFailure("pw:" + ip)
 		httpError(w, http.StatusUnauthorized, "current password is incorrect")
 		return
 	}
@@ -142,6 +161,7 @@ func (s *Server) handleChangeMyPassword(w http.ResponseWriter, r *http.Request) 
 		httpError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.loginLimiter.reset("pw:" + ip)
 	currentToken := ""
 	if c, err := r.Cookie(sessionCookie); err == nil {
 		currentToken = c.Value

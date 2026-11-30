@@ -43,14 +43,40 @@ func Detect(ctx context.Context) []Device {
 	return devices
 }
 
+func sanitizedEnv() []string {
+	var out []string
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "ROOKERY_") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
 func detectNvidia(ctx context.Context) []Device {
-	smi, err := exec.LookPath("nvidia-smi")
-	if err != nil {
+	var smi string
+	for _, candidate := range []string{"/usr/bin/nvidia-smi", "/usr/local/bin/nvidia-smi"} {
+		if st, err := os.Stat(candidate); err == nil && !st.IsDir() && st.Mode()&0o111 != 0 {
+			smi = candidate
+			break
+		}
+	}
+	if smi == "" && os.Geteuid() != 0 {
+		var err error
+		smi, err = exec.LookPath("nvidia-smi")
+		if err != nil {
+			return nil
+		}
+	}
+	if smi == "" {
 		return nil
 	}
-	out, err := exec.CommandContext(ctx, smi,
+	cmd := exec.CommandContext(ctx, smi,
 		"--query-gpu=index,name,memory.total,memory.used,utilization.gpu",
-		"--format=csv,noheader,nounits").Output()
+		"--format=csv,noheader,nounits")
+	cmd.Env = sanitizedEnv()
+	out, err := cmd.Output()
 	if err != nil {
 		return nil
 	}

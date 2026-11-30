@@ -83,12 +83,24 @@ func OpenRemote(ctx context.Context, target, dir string) (*Store, error) {
 // Dir returns the directory this store tracks.
 func (s *Store) Dir() string { return s.dir }
 
-// run executes git in the store directory with a fixed committer identity,
-// so commits work on hosts where git was never configured.
+func sanitizedEnv() []string {
+	var out []string
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "ROOKERY_") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
+// run executes git in the store directory with a fixed committer identity and
+// hooks disabled, so untrusted local repo configs cannot execute hooks.
 func (s *Store) run(ctx context.Context, args ...string) (string, error) {
 	full := append([]string{
 		"git",
 		"-C", s.dir,
+		"-c", "core.hooksPath=/dev/null",
 		"-c", "user.name=rookery",
 		"-c", "user.email=rookery@localhost",
 	}, args...)
@@ -102,6 +114,7 @@ func (s *Store) run(ctx context.Context, args ...string) (string, error) {
 		return out, nil
 	}
 	cmd := exec.CommandContext(ctx, full[0], full[1:]...)
+	cmd.Env = sanitizedEnv()
 	var stdout, stderr strings.Builder
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

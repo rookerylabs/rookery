@@ -54,7 +54,11 @@ func Parse(data []byte) (*File, error) {
 		if cur == nil {
 			return nil, fmt.Errorf("line %d: entry %q outside of any section", lineNo, line)
 		}
-		cur.Entries = append(cur.Entries, Entry{Key: strings.TrimSpace(key), Value: strings.TrimSpace(value)})
+		k := strings.TrimSpace(key)
+		if k == "" {
+			return nil, fmt.Errorf("line %d: empty key in %q", lineNo, line)
+		}
+		cur.Entries = append(cur.Entries, Entry{Key: k, Value: strings.TrimSpace(value)})
 	}
 	return f, nil
 }

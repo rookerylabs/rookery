@@ -22,9 +22,9 @@ func TestScopePrefixes(t *testing.T) {
 		scope Scope
 		want  string
 	}{
-		{Scope{}, "systemctl start x.service"},
-		{Scope{User: "alice"}, "systemctl --user start x.service"},
-		{Scope{User: "bob"}, "systemctl --user --machine bob@.host start x.service"},
+		{Scope{}, "systemctl start -- x.service"},
+		{Scope{User: "alice"}, "systemctl --user start -- x.service"},
+		{Scope{User: "bob"}, "systemctl --user --machine bob@.host start -- x.service"},
 	}
 	for _, c := range cases {
 		f := &fakeRunner{}

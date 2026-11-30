@@ -11,14 +11,52 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
 	"path"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/rookerylabs/rookery/internal/hostinfo"
 )
+
+var (
+	sshTargetRe = regexp.MustCompile(`^([A-Za-z0-9._-]+@)?([A-Za-z0-9][A-Za-z0-9._-]*|\[[0-9A-Fa-f:]+\])(:[0-9]{1,5})?$`)
+)
+
+// ValidateTarget checks that an SSH target is a safe host or user@host spec
+// (never starting with '-' or containing whitespace/control characters).
+func ValidateTarget(target string) error {
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return fmt.Errorf("empty ssh target")
+	}
+	if strings.HasPrefix(target, "-") || !sshTargetRe.MatchString(target) {
+		return fmt.Errorf("invalid ssh target %q", target)
+	}
+	return nil
+}
+
+func sanitizedEnv() []string {
+	var out []string
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "ROOKERY_") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
+func validImageArg(image string) error {
+	image = strings.TrimSpace(image)
+	if image == "" || strings.HasPrefix(image, "-") || strings.ContainsAny(image, " \t\r\n") {
+		return fmt.Errorf("invalid image reference %q", image)
+	}
+	return nil
+}
 
 // SSHCommand is the ssh invocation prefix. BatchMode keeps a missing key or
 // password prompt from hanging the server. Tests point this at a shim.
@@ -57,9 +95,10 @@ func Script(userSession bool, argv []string) string {
 }
 
 // Argv builds the full local ssh invocation that runs script on target.
+// Placing "--" before target ensures OpenSSH never parses target as an option.
 func Argv(target, script string) []string {
 	out := append([]string{}, SSHCommand...)
-	return append(out, target, "--", "sh", "-c", Quote(script))
+	return append(out, "--", target, "sh", "-c", Quote(script))
 }
 
 // Error is a failed remote execution. ssh reserves exit code 255 for
@@ -86,8 +125,12 @@ func (e *Error) Transport() bool { return e.ExitCode == 255 || e.ExitCode == -1 
 // remote command. Output is the remote stdout; a non-zero remote exit
 // returns an *Error carrying remote stderr and the exit code.
 func Run(ctx context.Context, target, script string, stdin []byte) (string, error) {
+	if err := ValidateTarget(target); err != nil {
+		return "", err
+	}
 	argv := Argv(target, script)
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	cmd.Env = sanitizedEnv()
 	if stdin != nil {
 		cmd.Stdin = bytes.NewReader(stdin)
 	}
@@ -119,7 +162,7 @@ func ReadFile(ctx context.Context, target, p string) ([]byte, error) {
 func WriteFileAtomic(ctx context.Context, target, p string, data []byte) error {
 	dir := path.Dir(p)
 	script := fmt.Sprintf(
-		`d=%s && mkdir -p -- "$d" && t=$(mktemp "$d/.rookery-XXXXXX") && cat > "$t" && chmod 644 -- "$t" && mv -- "$t" %s`,
+		`d=%s && mkdir -p -- "$d" && t=$(mktemp "$d/.rookery-XXXXXX") && trap 'rm -f -- "$t"' EXIT && cat > "$t" && chmod 600 -- "$t" && mv -- "$t" %s && trap - EXIT`,
 		Quote(dir), Quote(p))
 	_, err := Run(ctx, target, script, data)
 	return err
@@ -152,8 +195,8 @@ func ReadDirFiles(ctx context.Context, target, dir string) (map[string][]byte, e
 	}
 	token := "ROOKERY-" + hex.EncodeToString(tokenBytes)
 	script := fmt.Sprintf(
-		`if [ -d %s ]; then for f in %s/*; do [ -f "$f" ] || continue; printf '\n%s %%s\n' "$f"; cat -- "$f"; done; fi`,
-		Quote(dir), Quote(dir), token)
+		`if [ -d %s ] && [ ! -L %s ]; then for f in %s/*; do [ -f "$f" ] && [ ! -L "$f" ] || continue; case "$f" in *.container|*.pod|*.network|*.volume|*.kube|*.image|*.build) printf '\n%s %%s\n' "$f"; head -c 1048576 -- "$f" ;; esac; done; fi`,
+		Quote(dir), Quote(dir), Quote(dir), token)
 	out, err := Run(ctx, target, script, nil)
 	if err != nil {
 		return nil, err
@@ -183,8 +226,11 @@ func SortedNames(files map[string][]byte) []string {
 // image — the remote counterpart of the local Podman API lookup that drives
 // update checks.
 func ImageDigests(ctx context.Context, target string, userSession bool, image string) ([]string, error) {
+	if err := validImageArg(image); err != nil {
+		return nil, err
+	}
 	script := Script(userSession, []string{
-		"podman", "image", "inspect", "--format", "{{range .RepoDigests}}{{println .}}{{end}}", image})
+		"podman", "image", "inspect", "--format", "{{range .RepoDigests}}{{println .}}{{end}}", "--", image})
 	out, err := Run(ctx, target, script, nil)
 	if err != nil {
 		return nil, err
@@ -200,7 +246,10 @@ func ImageDigests(ctx context.Context, target string, userSession bool, image st
 
 // PullImage pulls image on the remote host.
 func PullImage(ctx context.Context, target string, userSession bool, image string) error {
-	_, err := Run(ctx, target, Script(userSession, []string{"podman", "pull", "-q", image}), nil)
+	if err := validImageArg(image); err != nil {
+		return err
+	}
+	_, err := Run(ctx, target, Script(userSession, []string{"podman", "pull", "-q", "--", image}), nil)
 	return err
 }
 

@@ -4,12 +4,11 @@
 package userstore
 
 import (
-	"crypto/hmac"
+	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
-	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -23,9 +22,10 @@ import (
 )
 
 const (
-	// OWASP's 2023+ recommendation for PBKDF2-HMAC-SHA256.
-	iterations = 210_000
-	keyLen     = 32
+	// Kept at 210,000 iterations for backwards compatibility with existing stored hashes.
+	iterations     = 210_000
+	keyLen         = 32
+	maxPasswordLen = 1024
 
 	RoleAdmin  = "admin"
 	RoleViewer = "viewer"
@@ -132,8 +132,8 @@ func (s *Store) CreateWithProfile(user User, password string) error {
 	if email != "" && !emailRe.MatchString(email) {
 		return fmt.Errorf("invalid email")
 	}
-	if len(password) < 8 {
-		return fmt.Errorf("password must be at least 8 characters")
+	if len(password) < 8 || len(password) > maxPasswordLen {
+		return fmt.Errorf("password must be between 8 and %d characters", maxPasswordLen)
 	}
 	role := user.Role
 	if role != RoleAdmin && role != RoleViewer {
@@ -146,7 +146,7 @@ func (s *Store) CreateWithProfile(user User, password string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, err := s.db.Exec(`INSERT INTO users(username, email, role, salt, hash, must_change_password, must_set_email)
-VALUES (?, ?, ?, ?, ?, ?, ?)`, name, email, role, hex.EncodeToString(salt), hex.EncodeToString(pbkdf2(password, salt)), user.MustChangePassword, user.MustSetEmail)
+VALUES (?, ?, ?, ?, ?, ?, ?)`, name, email, role, hex.EncodeToString(salt), hex.EncodeToString(deriveKey(password, salt)), user.MustChangePassword, user.MustSetEmail)
 	if err != nil {
 		if strings.Contains(err.Error(), "constraint failed") {
 			return fmt.Errorf("user %s already exists", name)
@@ -188,8 +188,8 @@ func (s *Store) Delete(name string) error {
 
 // SetPassword replaces name's password.
 func (s *Store) SetPassword(name, password string) error {
-	if len(password) < 8 {
-		return fmt.Errorf("password must be at least 8 characters")
+	if len(password) < 8 || len(password) > maxPasswordLen {
+		return fmt.Errorf("password must be between 8 and %d characters", maxPasswordLen)
 	}
 	salt := make([]byte, 16)
 	if _, err := rand.Read(salt); err != nil {
@@ -198,7 +198,7 @@ func (s *Store) SetPassword(name, password string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	res, err := s.db.Exec(`UPDATE users SET salt = ?, hash = ?, must_change_password = 0, updated_at = CURRENT_TIMESTAMP WHERE username = ?`,
-		hex.EncodeToString(salt), hex.EncodeToString(pbkdf2(password, salt)), name)
+		hex.EncodeToString(salt), hex.EncodeToString(deriveKey(password, salt)), name)
 	if err != nil {
 		return err
 	}
@@ -251,11 +251,14 @@ func (s *Store) Verify(name, password string) (role string, ok bool) {
 // VerifyUser checks credentials and returns public account metadata. Login
 // accepts either the username or the stored email address.
 func (s *Store) VerifyUser(name, password string) (User, bool) {
+	if len(password) > maxPasswordLen {
+		return User{}, false
+	}
 	s.mu.Lock()
 	u, err := s.getPrivateLocked(name)
 	s.mu.Unlock()
 	if err != nil {
-		pbkdf2(password, make([]byte, 16))
+		deriveKey(password, make([]byte, 16))
 		return User{}, false
 	}
 	salt, err := hex.DecodeString(u.Salt)
@@ -266,7 +269,7 @@ func (s *Store) VerifyUser(name, password string) (User, bool) {
 	if err != nil {
 		return User{}, false
 	}
-	if subtle.ConstantTimeCompare(pbkdf2(password, salt), want) != 1 {
+	if subtle.ConstantTimeCompare(deriveKey(password, salt), want) != 1 {
 		return User{}, false
 	}
 	return publicUser(u), true
@@ -313,8 +316,8 @@ func (s *Store) CompleteOnboarding(name, email, currentPassword, newPassword str
 	if !emailRe.MatchString(email) {
 		return fmt.Errorf("valid email is required")
 	}
-	if len(newPassword) < 8 {
-		return fmt.Errorf("new password must be at least 8 characters")
+	if len(newPassword) < 8 || len(newPassword) > maxPasswordLen {
+		return fmt.Errorf("new password must be between 8 and %d characters", maxPasswordLen)
 	}
 	if _, ok := s.VerifyUser(name, currentPassword); !ok {
 		return fmt.Errorf("current password is incorrect")
@@ -326,7 +329,7 @@ func (s *Store) CompleteOnboarding(name, email, currentPassword, newPassword str
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	res, err := s.db.Exec(`UPDATE users SET email = ?, salt = ?, hash = ?, must_change_password = 0, must_set_email = 0, updated_at = CURRENT_TIMESTAMP WHERE username = ?`,
-		email, hex.EncodeToString(salt), hex.EncodeToString(pbkdf2(newPassword, salt)), name)
+		email, hex.EncodeToString(salt), hex.EncodeToString(deriveKey(newPassword, salt)), name)
 	if err != nil {
 		return err
 	}
@@ -418,29 +421,11 @@ VALUES (?, ?, ?, ?, ?, ?, ?)`, u.Name, strings.TrimSpace(u.Email), u.Role, u.Sal
 	return tx.Commit()
 }
 
-// pbkdf2 is RFC 2898 PBKDF2-HMAC-SHA256 — implemented here because the
-// standard library has no KDF and Rookery has a zero-dependency rule.
-func pbkdf2(password string, salt []byte) []byte {
-	prf := hmac.New(sha256.New, []byte(password))
-	var out []byte
-	var block [4]byte
-	for i := 1; len(out) < keyLen; i++ {
-		binary.BigEndian.PutUint32(block[:], uint32(i))
-		prf.Reset()
-		prf.Write(salt)
-		prf.Write(block[:])
-		u := prf.Sum(nil)
-		t := make([]byte, len(u))
-		copy(t, u)
-		for j := 1; j < iterations; j++ {
-			prf.Reset()
-			prf.Write(u)
-			u = prf.Sum(nil)
-			for k := range t {
-				t[k] ^= u[k]
-			}
-		}
-		out = append(out, t...)
+// deriveKey computes RFC 2898 PBKDF2-HMAC-SHA256 using Go's stdlib crypto/pbkdf2.
+func deriveKey(password string, salt []byte) []byte {
+	key, err := pbkdf2.Key(sha256.New, password, salt, iterations, keyLen)
+	if err != nil {
+		panic(err)
 	}
-	return out[:keyLen]
+	return key
 }

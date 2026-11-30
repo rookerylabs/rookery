@@ -143,7 +143,7 @@ func New(cfg Config) (*Client, error) {
 		cfg.DefaultRole = RoleViewer
 	}
 	if cfg.HTTPClient == nil {
-		cfg.HTTPClient = http.DefaultClient
+		cfg.HTTPClient = &http.Client{Timeout: 10 * time.Second}
 	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
@@ -156,6 +156,12 @@ func (c *Client) ProviderName() string { return c.cfg.ProviderName }
 func (c *Client) RedirectURL() string { return c.cfg.RedirectURL }
 
 func (c *Client) AuthCodeURL(ctx context.Context, redirectURL, state, nonce string) (string, error) {
+	return c.AuthCodeURLWithPKCE(ctx, redirectURL, state, nonce, "")
+}
+
+// AuthCodeURLWithPKCE builds the authorization redirect URL, attaching S256
+// PKCE parameters when codeChallenge is non-empty.
+func (c *Client) AuthCodeURLWithPKCE(ctx context.Context, redirectURL, state, nonce, codeChallenge string) (string, error) {
 	if redirectURL == "" {
 		redirectURL = c.cfg.RedirectURL
 	}
@@ -171,10 +177,24 @@ func (c *Client) AuthCodeURL(ctx context.Context, redirectURL, state, nonce stri
 		"state":         {state},
 		"nonce":         {nonce},
 	}
+	if codeChallenge != "" {
+		v.Set("code_challenge", codeChallenge)
+		v.Set("code_challenge_method", "S256")
+	}
 	return d.AuthorizationEndpoint + "?" + v.Encode(), nil
 }
 
+// PKCEChallenge derives an RFC 7636 S256 code_challenge from a code_verifier.
+func PKCEChallenge(verifier string) string {
+	sum := sha256.Sum256([]byte(verifier))
+	return base64.RawURLEncoding.EncodeToString(sum[:])
+}
+
 func (c *Client) Exchange(ctx context.Context, code, redirectURL, nonce string) (Claims, error) {
+	return c.ExchangeWithPKCE(ctx, code, redirectURL, nonce, "")
+}
+
+func (c *Client) ExchangeWithPKCE(ctx context.Context, code, redirectURL, nonce, codeVerifier string) (Claims, error) {
 	if redirectURL == "" {
 		redirectURL = c.cfg.RedirectURL
 	}
@@ -188,6 +208,9 @@ func (c *Client) Exchange(ctx context.Context, code, redirectURL, nonce string) 
 		"redirect_uri":  {redirectURL},
 		"client_id":     {c.cfg.ClientID},
 		"client_secret": {c.cfg.ClientSecret},
+	}
+	if codeVerifier != "" {
+		form.Set("code_verifier", codeVerifier)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.TokenEndpoint, strings.NewReader(form.Encode()))
 	if err != nil {
@@ -207,7 +230,7 @@ func (c *Client) Exchange(ctx context.Context, code, redirectURL, nonce string) 
 	var tok struct {
 		IDToken string `json:"id_token"`
 	}
-	if err := json.NewDecoder(res.Body).Decode(&tok); err != nil {
+	if err := json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&tok); err != nil {
 		return Claims{}, err
 	}
 	if tok.IDToken == "" {
@@ -286,7 +309,7 @@ func (c *Client) validateClaims(claims Claims, nonce string) error {
 	if !audienceContains(claims.Audience, c.cfg.ClientID) {
 		return errors.New("id_token audience does not include this client")
 	}
-	if audCount(claims.Audience) > 1 && claims.AuthorizedParty != c.cfg.ClientID {
+	if (audCount(claims.Audience) > 1 || claims.AuthorizedParty != "") && claims.AuthorizedParty != c.cfg.ClientID {
 		return errors.New("id_token authorized party does not match this client")
 	}
 	now := c.cfg.Now().Unix()
@@ -313,7 +336,11 @@ func (c *Client) roleFor(claims Claims) string {
 		}
 		return false
 	}
-	if matches([]string{claims.Subject, claims.Email, claims.PreferredUsername}, c.cfg.AdminUsers) ||
+	candidates := []string{claims.Subject, claims.PreferredUsername}
+	if claims.EmailVerified != nil && *claims.EmailVerified && strings.TrimSpace(claims.Email) != "" {
+		candidates = append(candidates, claims.Email)
+	}
+	if matches(candidates, c.cfg.AdminUsers) ||
 		matches(claims.Groups, c.cfg.AdminGroups) {
 		return RoleAdmin
 	}
@@ -388,18 +415,25 @@ func (c *Client) discovery(ctx context.Context) (discovery, error) {
 	if d.AuthorizationEndpoint == "" || d.TokenEndpoint == "" || d.JWKSURI == "" {
 		return discovery{}, errors.New("oidc discovery document is missing required endpoints")
 	}
+	requireHTTPS := strings.HasPrefix(strings.ToLower(c.cfg.Issuer), "https://")
+	for _, ep := range []struct{ name, raw string }{
+		{"authorization_endpoint", d.AuthorizationEndpoint},
+		{"token_endpoint", d.TokenEndpoint},
+		{"jwks_uri", d.JWKSURI},
+	} {
+		u, err := url.Parse(ep.raw)
+		if err != nil || u.Host == "" || (u.Scheme != "https" && (requireHTTPS || u.Scheme != "http")) {
+			return discovery{}, fmt.Errorf("oidc discovery %s has invalid URL %q", ep.name, ep.raw)
+		}
+	}
 	c.mu.Lock()
 	c.disco, c.discoUntil = d, c.cfg.Now().Add(time.Hour)
 	c.mu.Unlock()
 	return d, nil
 }
 
-func (c *Client) key(ctx context.Context, kid, alg string) (any, error) {
-	set, err := c.keys(ctx)
-	if err != nil {
-		return nil, err
-	}
-	for _, k := range set.Keys {
+func matchJWK(keys []jwk, kid, alg string) (any, bool, error) {
+	for _, k := range keys {
 		if kid != "" && k.Kid != kid {
 			continue
 		}
@@ -410,11 +444,24 @@ func (c *Client) key(ctx context.Context, kid, alg string) (any, error) {
 			continue
 		}
 		if alg == "RS256" && k.Kty == "RSA" {
-			return rsaKey(k)
+			key, err := rsaKey(k)
+			return key, true, err
 		}
 		if alg == "ES256" && k.Kty == "EC" {
-			return ecKey(k)
+			key, err := ecKey(k)
+			return key, true, err
 		}
+	}
+	return nil, false, nil
+}
+
+func (c *Client) key(ctx context.Context, kid, alg string) (any, error) {
+	set, err := c.keys(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if key, found, err := matchJWK(set.Keys, kid, alg); found {
+		return key, err
 	}
 	if kid != "" {
 		c.mu.Lock()
@@ -424,13 +471,8 @@ func (c *Client) key(ctx context.Context, kid, alg string) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		for _, k := range set.Keys {
-			if k.Kid == kid && alg == "RS256" && k.Kty == "RSA" {
-				return rsaKey(k)
-			}
-			if k.Kid == kid && alg == "ES256" && k.Kty == "EC" {
-				return ecKey(k)
-			}
+		if key, found, err := matchJWK(set.Keys, kid, alg); found {
+			return key, err
 		}
 	}
 	return nil, fmt.Errorf("no matching %s signing key for kid %q", alg, kid)
@@ -485,6 +527,9 @@ func rsaKey(k jwk) (*rsa.PublicKey, error) {
 		if !ok {
 			return nil, errors.New("x5c certificate is not RSA")
 		}
+		if pub.N == nil || pub.N.BitLen() < 2048 {
+			return nil, errors.New("RSA key modulus too small (minimum 2048 bits)")
+		}
 		return pub, nil
 	}
 	nb, err := base64.RawURLEncoding.DecodeString(k.N)
@@ -499,10 +544,14 @@ func rsaKey(k jwk) (*rsa.PublicKey, error) {
 	for _, b := range eb {
 		e = e<<8 + int(b)
 	}
-	if e == 0 {
-		return nil, errors.New("RSA exponent is zero")
+	if e < 3 || e%2 == 0 {
+		return nil, errors.New("invalid RSA exponent")
 	}
-	return &rsa.PublicKey{N: new(big.Int).SetBytes(nb), E: e}, nil
+	n := new(big.Int).SetBytes(nb)
+	if n.BitLen() < 2048 {
+		return nil, errors.New("RSA key modulus too small (minimum 2048 bits)")
+	}
+	return &rsa.PublicKey{N: n, E: e}, nil
 }
 
 func ecKey(k jwk) (*ecdsa.PublicKey, error) {
@@ -517,7 +566,13 @@ func ecKey(k jwk) (*ecdsa.PublicKey, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &ecdsa.PublicKey{Curve: elliptic.P256(), X: new(big.Int).SetBytes(xb), Y: new(big.Int).SetBytes(yb)}, nil
+	x := new(big.Int).SetBytes(xb)
+	y := new(big.Int).SetBytes(yb)
+	curve := elliptic.P256()
+	if !curve.IsOnCurve(x, y) {
+		return nil, errors.New("EC public key point is not on P-256 curve")
+	}
+	return &ecdsa.PublicKey{Curve: curve, X: x, Y: y}, nil
 }
 
 func issuerEqual(a, b string) bool {

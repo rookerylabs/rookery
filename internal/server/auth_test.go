@@ -464,14 +464,26 @@ func TestOIDCLoginLinksExistingLocalUserByEmail(t *testing.T) {
 	}, "localpassword1"); err != nil {
 		t.Fatal(err)
 	}
+	emailVerified := true
 	user, role := srv.resolveOIDCIdentity(oidc.Claims{
 		Username:          "tobagin",
 		Email:             "OWNER@example.test",
+		EmailVerified:     &emailVerified,
 		PreferredUsername: "tobagin",
 		Role:              userstore.RoleViewer,
 	})
 	if user != "admin" || role != userstore.RoleAdmin {
 		t.Fatalf("resolved OIDC identity = %q/%q, want admin/admin", user, role)
+	}
+	// Missing email_verified must NOT link to a local admin account.
+	user, role = srv.resolveOIDCIdentity(oidc.Claims{
+		Username:          "tobagin",
+		Email:             "OWNER@example.test",
+		PreferredUsername: "tobagin",
+		Role:              userstore.RoleViewer,
+	})
+	if user != "tobagin" || role != userstore.RoleViewer {
+		t.Fatalf("omitted email_verified resolved = %q/%q, want tobagin/viewer", user, role)
 	}
 	emailUnverified := false
 	user, role = srv.resolveOIDCIdentity(oidc.Claims{

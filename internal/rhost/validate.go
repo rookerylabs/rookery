@@ -26,6 +26,9 @@ var GeneratorCandidates = []string{
 // this" rule as locally, which matters when hosts run different Podman
 // versions. name must already have passed quadlet.CheckName.
 func ValidateRemote(ctx context.Context, target string, userScope bool, name, content string) (quadlet.ValidationResult, error) {
+	if err := quadlet.CheckName(name); err != nil {
+		return quadlet.ValidationResult{}, err
+	}
 	userFlag := ""
 	if userScope {
 		userFlag = " -user"

@@ -2,7 +2,9 @@
 package appdb
 
 import (
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,21 +12,27 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const CurrentSchema = 7
+const CurrentSchema = 8
 
 // Open opens rookery.db and applies all schema migrations.
 func Open(path string) (*sql.DB, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)")
+	// Pre-create with 0600 so the file is never world-readable even briefly.
+	if f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600); err != nil {
+		return nil, err
+	} else {
+		_ = f.Close()
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		return nil, err
+	}
+	db, err := sql.Open("sqlite", path+"?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)")
 	if err != nil {
 		return nil, err
 	}
-	if err := os.Chmod(path, 0o600); err != nil && !os.IsNotExist(err) {
-		db.Close()
-		return nil, err
-	}
+	db.SetMaxOpenConns(1)
 	if err := migrate(db); err != nil {
 		db.Close()
 		return nil, err
@@ -34,6 +42,34 @@ func Open(path string) (*sql.DB, error) {
 		return nil, err
 	}
 	return db, nil
+}
+
+// GetOrCreateServerSecret returns a persistent 32-byte random secret stored in
+// rookery.db under the given name, creating it on first use.
+func GetOrCreateServerSecret(db *sql.DB, name string) ([]byte, error) {
+	var raw string
+	err := db.QueryRow(`SELECT value_hex FROM server_secrets WHERE name = ?`, name).Scan(&raw)
+	if err == nil {
+		b, decErr := hex.DecodeString(raw)
+		if decErr == nil && len(b) >= 32 {
+			return b, nil
+		}
+	} else if err != sql.ErrNoRows {
+		return nil, err
+	}
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return nil, err
+	}
+	_, err = db.Exec(`INSERT INTO server_secrets(name, value_hex) VALUES (?, ?)
+ON CONFLICT(name) DO NOTHING`, name, hex.EncodeToString(buf))
+	if err != nil {
+		return nil, err
+	}
+	if err := db.QueryRow(`SELECT value_hex FROM server_secrets WHERE name = ?`, name).Scan(&raw); err != nil {
+		return nil, err
+	}
+	return hex.DecodeString(raw)
 }
 
 func migrate(db *sql.DB) error {
@@ -165,6 +201,14 @@ func applyMigration(db *sql.DB, version int) error {
 			if _, err := tx.Exec(stmt); err != nil {
 				return err
 			}
+		}
+	case 8:
+		if _, err := tx.Exec(`CREATE TABLE server_secrets (
+	name TEXT PRIMARY KEY,
+	value_hex TEXT NOT NULL,
+	created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+)`); err != nil {
+			return err
 		}
 	default:
 		return fmt.Errorf("unknown schema version %d", version)

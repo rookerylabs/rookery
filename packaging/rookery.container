@@ -27,7 +27,10 @@ Volume=/run/systemd:/run/systemd
 # makes the dashboard show the real hostname instead of the container ID.
 PodmanArgs=--pid=host --uts=host
 Volume=/var/log/journal:/var/log/journal:ro
-Volume=/run/podman/podman.sock:/run/podman/podman.sock:ro
+# Security note: bind-mounting the Podman Unix socket grants full API access
+# to the host's rootful Podman daemon regardless of mount flags — treat this
+# container as host-privileged.
+Volume=/run/podman/podman.sock:/run/podman/podman.sock
 # Host user scopes: rookery discovers rootless users and reaches their
 # sessions via `systemctl --user --machine user@.host`. That needs the
 # host's passwd, homes, per-user runtime dirs, and system D-Bus.

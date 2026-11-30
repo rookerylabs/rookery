@@ -1,3 +1,11 @@
 .git
+.fusion
+.worktrees
 dist
 rookery
+test-results
+web/node_modules
+web/dist
+web/test-results
+web/playwright-report
+*.tmp

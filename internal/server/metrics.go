@@ -8,9 +8,16 @@ import (
 )
 
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
-	if s.authConfigured() && !s.authenticated(r) {
-		httpError(w, http.StatusUnauthorized, "authentication required")
-		return
+	if s.authConfigured() {
+		sess, ok := s.session(r)
+		if !ok {
+			httpError(w, http.StatusUnauthorized, "authentication required")
+			return
+		}
+		if s.users != nil && s.users.NeedsOnboarding(sess.user) {
+			httpError(w, http.StatusForbidden, "complete first-login setup before using Rookery")
+			return
+		}
 	}
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
 	fmt.Fprintf(w, "rookery_build_info{version=%q} 1\n", s.version)

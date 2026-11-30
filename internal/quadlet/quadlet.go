@@ -6,8 +6,11 @@ package quadlet
 import (
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
+
+var validStemRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._@-]{0,200}$`)
 
 // Kind is the Quadlet unit type, derived from the file extension.
 type Kind string
@@ -73,14 +76,18 @@ func CheckName(name string) error {
 	if name == "" {
 		return fmt.Errorf("empty unit name")
 	}
-	if name != filepath.Base(name) || strings.ContainsAny(name, "/\\") {
+	if name != filepath.Base(name) || strings.ContainsAny(name, "/\\") || strings.Contains(name, "..") {
 		return fmt.Errorf("invalid unit name %q", name)
 	}
-	if strings.HasPrefix(name, ".") {
-		return fmt.Errorf("unit name %q may not start with a dot", name)
+	if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "-") {
+		return fmt.Errorf("unit name %q may not start with a dot or hyphen", name)
 	}
 	if KindFromName(name) == "" {
 		return fmt.Errorf("unit name %q does not have a quadlet extension", name)
+	}
+	stem := strings.TrimSuffix(name, filepath.Ext(name))
+	if !validStemRe.MatchString(stem) {
+		return fmt.Errorf("unit name %q contains disallowed characters", name)
 	}
 	return nil
 }

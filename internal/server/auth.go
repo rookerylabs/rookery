@@ -8,6 +8,8 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -22,8 +24,11 @@ import (
 const (
 	sessionCookie     = "rookery_session"
 	shareCookie       = "rookery_share"
+	oidcCookie        = "rookery_oidc"
 	defaultSessionTTL = 24 * time.Hour
 	shareTTL          = 7 * 24 * time.Hour
+	maxOIDCStates     = 1024
+	maxAuthBodyBytes  = 64 << 10
 )
 
 // session is one logged-in browser.
@@ -33,10 +38,8 @@ type session struct {
 	expiry time.Time
 }
 
-// sessions is an in-memory token store — deliberate: restarting Rookery
-// logs everyone out and leaves nothing on disk. Expiry is sliding: every
-// authenticated request pushes it out by the TTL, so "session timeout"
-// means idle timeout.
+// sessions stores active login tokens (in-memory or backed by SQLite).
+// Expiry is sliding: authenticated activity pushes it out by the TTL.
 type sessions struct {
 	mu     sync.Mutex
 	tokens map[string]*session
@@ -45,8 +48,10 @@ type sessions struct {
 }
 
 type oidcState struct {
-	nonce  string
-	expiry time.Time
+	nonce    string
+	verifier string
+	binding  string
+	expiry   time.Time
 }
 
 type oidcStates struct {
@@ -58,7 +63,7 @@ func newOIDCStates() *oidcStates {
 	return &oidcStates{states: map[string]oidcState{}}
 }
 
-func (s *oidcStates) create(nonce string) (string, error) {
+func (s *oidcStates) create(nonce, verifier, binding string) (string, error) {
 	state, err := oidc.RandomToken()
 	if err != nil {
 		return "", err
@@ -71,22 +76,124 @@ func (s *oidcStates) create(nonce string) (string, error) {
 			delete(s.states, k)
 		}
 	}
-	s.states[state] = oidcState{nonce: nonce, expiry: now.Add(10 * time.Minute)}
+	if len(s.states) >= maxOIDCStates {
+		return "", errors.New("too many pending OIDC logins")
+	}
+	s.states[state] = oidcState{
+		nonce:    nonce,
+		verifier: verifier,
+		binding:  binding,
+		expiry:   now.Add(10 * time.Minute),
+	}
 	return state, nil
 }
 
-func (s *oidcStates) take(state string) (string, bool) {
+func (s *oidcStates) take(state, binding string) (oidcState, bool) {
+	if state == "" || binding == "" {
+		return oidcState{}, false
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	v, ok := s.states[state]
 	if !ok {
-		return "", false
+		return oidcState{}, false
+	}
+	if subtle.ConstantTimeCompare([]byte(v.binding), []byte(binding)) != 1 {
+		return oidcState{}, false
 	}
 	delete(s.states, state)
 	if time.Now().After(v.expiry) {
-		return "", false
+		return oidcState{}, false
 	}
-	return v.nonce, true
+	return v, true
+}
+
+type authRateLimiter struct {
+	mu       sync.Mutex
+	attempts map[string][]time.Time
+	limit    int
+	window   time.Duration
+}
+
+func newAuthRateLimiter(limit int, window time.Duration) *authRateLimiter {
+	return &authRateLimiter{
+		attempts: map[string][]time.Time{},
+		limit:    limit,
+		window:   window,
+	}
+}
+
+func (l *authRateLimiter) allow(key string) bool {
+	if l == nil {
+		return true
+	}
+	now := time.Now()
+	cutoff := now.Add(-l.window)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	prev := l.attempts[key]
+	kept := prev[:0]
+	for _, ts := range prev {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	if len(kept) == 0 {
+		delete(l.attempts, key)
+		return true
+	}
+	l.attempts[key] = kept
+	return len(kept) < l.limit
+}
+
+func (l *authRateLimiter) recordFailure(key string) {
+	if l == nil {
+		return
+	}
+	now := time.Now()
+	cutoff := now.Add(-l.window)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.attempts) >= 4096 {
+		for k, list := range l.attempts {
+			if len(list) == 0 || !list[len(list)-1].After(cutoff) {
+				delete(l.attempts, k)
+			}
+		}
+		if len(l.attempts) >= 4096 {
+			clear(l.attempts)
+		}
+	}
+	prev := l.attempts[key]
+	kept := prev[:0]
+	for _, ts := range prev {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	l.attempts[key] = append(kept, now)
+}
+
+func (l *authRateLimiter) reset(key string) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	delete(l.attempts, key)
+	l.mu.Unlock()
+}
+
+func clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+	if err != nil {
+		return strings.TrimSpace(r.RemoteAddr)
+	}
+	return host
+}
+
+func isLoopbackRemote(remoteAddr string) bool {
+	ip := net.ParseIP(clientIP(&http.Request{RemoteAddr: remoteAddr}))
+	return ip != nil && ip.IsLoopback()
 }
 
 func newSessions(ttl time.Duration) *sessions {
@@ -151,7 +258,11 @@ func (s *sessions) get(token string) (*session, bool) {
 			return nil, false
 		}
 		expiry := now.Add(s.ttl)
-		_ = appdb.PutSession(s.db, row.IDHash, row.Username, row.Role, expiry, now)
+		if now.Sub(row.LastSeenAt) >= time.Minute || row.ExpiresAt.Sub(now) < s.ttl/2 {
+			_ = appdb.PutSession(s.db, row.IDHash, row.Username, row.Role, expiry, now)
+		} else {
+			expiry = row.ExpiresAt
+		}
 		return &session{user: row.Username, role: row.Role, expiry: expiry}, true
 	}
 	sess, ok := s.tokens[token]
@@ -225,24 +336,41 @@ func (s *Server) authRequired(r *http.Request) bool {
 
 // session returns the request's live session, if any.
 func (s *Server) session(r *http.Request) (*session, bool) {
-	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") && s.users != nil {
-		raw := strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
-		tok, ok, err := appdb.GetAPIToken(s.users.DB(), bearerHash(raw))
-		if err == nil && ok {
-			if tok.ExpiresAt != "" {
-				if exp, err := time.Parse(time.RFC3339Nano, tok.ExpiresAt); err == nil && time.Now().After(exp) {
-					return nil, false
-				}
-			}
-			_ = appdb.TouchAPIToken(s.users.DB(), tok.IDHash)
-			return &session{user: "token:" + tok.Name, role: tok.Role, expiry: time.Now().Add(s.sess.ttl)}, true
+	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
+		if s.users == nil {
+			return nil, false
 		}
+		raw := strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+		if raw == "" {
+			return nil, false
+		}
+		tok, ok, err := appdb.GetAPIToken(s.users.DB(), bearerHash(raw))
+		if err != nil || !ok {
+			return nil, false
+		}
+		if tok.ExpiresAt != "" {
+			exp, err := time.Parse(time.RFC3339Nano, tok.ExpiresAt)
+			if err != nil || time.Now().After(exp) {
+				return nil, false
+			}
+		}
+		_ = appdb.TouchAPIToken(s.users.DB(), tok.IDHash)
+		return &session{user: "token:" + tok.Name, role: tok.Role, expiry: time.Now().Add(s.sess.ttl)}, true
 	}
 	c, err := r.Cookie(sessionCookie)
 	if err != nil {
 		return nil, false
 	}
-	return s.sess.get(c.Value)
+	sess, ok := s.sess.get(c.Value)
+	if !ok {
+		return nil, false
+	}
+	if s.users != nil {
+		if u, exists := s.users.Get(sess.user); exists {
+			sess.role = u.Role
+		}
+	}
+	return sess, true
 }
 
 func (s *Server) authenticated(r *http.Request) bool {
@@ -271,23 +399,42 @@ func readOnlyAllowed(r *http.Request) bool {
    revokes every outstanding link. Enforcement lives in ServeHTTP — the UI
    hiding buttons is cosmetics, this is the boundary. */
 
-func (s *Server) shareKey() []byte {
-	material := "rookery-share:" + s.password
-	if s.users != nil {
-		material += ":" + s.users.Fingerprint()
+func (s *Server) shareKey() ([]byte, bool) {
+	if len(s.shareSecret) < 32 {
+		return nil, false
 	}
-	h := sha256.Sum256([]byte(material))
-	return h[:]
+	h := sha256.New()
+	h.Write([]byte("rookery-share:"))
+	h.Write(s.shareSecret)
+	h.Write([]byte(":"))
+	h.Write([]byte(s.password))
+	if s.users != nil {
+		fp := s.users.Fingerprint()
+		if fp == "" {
+			return nil, false
+		}
+		h.Write([]byte(":"))
+		h.Write([]byte(fp))
+	}
+	return h.Sum(nil), true
 }
 
 func (s *Server) mintShare(expiry time.Time) string {
+	key, ok := s.shareKey()
+	if !ok {
+		return ""
+	}
 	msg := strconv.FormatInt(expiry.Unix(), 10)
-	mac := hmac.New(sha256.New, s.shareKey())
+	mac := hmac.New(sha256.New, key)
 	mac.Write([]byte("share:" + msg))
 	return msg + "." + hex.EncodeToString(mac.Sum(nil))
 }
 
 func (s *Server) shareValid(token string) bool {
+	key, ok := s.shareKey()
+	if !ok {
+		return false
+	}
 	expStr, sig, ok := strings.Cut(token, ".")
 	if !ok {
 		return false
@@ -296,7 +443,7 @@ func (s *Server) shareValid(token string) bool {
 	if err != nil || time.Now().Unix() > exp {
 		return false
 	}
-	mac := hmac.New(sha256.New, s.shareKey())
+	mac := hmac.New(sha256.New, key)
 	mac.Write([]byte("share:" + expStr))
 	want, err := hex.DecodeString(sig)
 	return err == nil && hmac.Equal(mac.Sum(nil), want)
@@ -373,10 +520,13 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"needed": s.setupNeeded()})
 		return
 	}
+	s.setupMu.Lock()
+	defer s.setupMu.Unlock()
 	if !s.setupNeeded() {
 		httpError(w, http.StatusForbidden, "setup has already been completed")
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxAuthBodyBytes)
 	var req struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
@@ -403,6 +553,12 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"authenticated": true})
 		return
 	}
+	ip := clientIP(r)
+	if !s.loginLimiter.allow(ip) {
+		httpError(w, http.StatusTooManyRequests, "too many failed login attempts; try again later")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxAuthBodyBytes)
 	var req struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
@@ -428,10 +584,13 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if !ok {
+		s.loginLimiter.recordFailure(ip)
+		s.auditAs(strings.TrimSpace(req.Username), "auth.login.failed", strings.TrimSpace(req.Username), map[string]any{"ip": ip})
 		time.Sleep(300 * time.Millisecond) // slow down brute force
 		httpError(w, http.StatusUnauthorized, "wrong username or password")
 		return
 	}
+	s.loginLimiter.reset(ip)
 	s.setSessionCookie(w, r, s.sess.create(user, role))
 	onboarding := s.users != nil && s.users.NeedsOnboarding(user)
 	s.auditAs(user, "auth.login", user, map[string]any{"role": role, "onboarding": onboarding})
@@ -452,6 +611,7 @@ func (s *Server) handleOnboarding(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"updated": sess.user})
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxAuthBodyBytes)
 	var req struct {
 		Email           string `json:"email"`
 		CurrentPassword string `json:"currentPassword"`
@@ -465,6 +625,11 @@ func (s *Server) handleOnboarding(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	currentToken := ""
+	if c, err := r.Cookie(sessionCookie); err == nil {
+		currentToken = c.Value
+	}
+	s.sess.revokeUser(sess.user, currentToken)
 	s.audit(r, "onboarding.complete", sess.user, map[string]any{"emailSet": req.Email != ""})
 	writeJSON(w, http.StatusOK, map[string]any{"updated": sess.user})
 }
@@ -479,16 +644,35 @@ func (s *Server) handleOIDCLogin(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusInternalServerError, "could not create OIDC nonce")
 		return
 	}
-	state, err := s.oidcStates.create(nonce)
+	verifier, err := oidc.RandomToken()
 	if err != nil {
-		httpError(w, http.StatusInternalServerError, "could not create OIDC state")
+		httpError(w, http.StatusInternalServerError, "could not create OIDC verifier")
 		return
 	}
-	u, err := s.oidc.AuthCodeURL(r.Context(), s.oidcRedirectURL(r), state, nonce)
+	binding, err := oidc.RandomToken()
 	if err != nil {
-		httpError(w, http.StatusBadGateway, err.Error())
+		httpError(w, http.StatusInternalServerError, "could not create OIDC binding")
 		return
 	}
+	state, err := s.oidcStates.create(nonce, verifier, binding)
+	if err != nil {
+		httpError(w, http.StatusTooManyRequests, "too many pending OIDC logins")
+		return
+	}
+	u, err := s.oidc.AuthCodeURLWithPKCE(r.Context(), s.oidcRedirectURL(r), state, nonce, oidc.PKCEChallenge(verifier))
+	if err != nil {
+		httpError(w, http.StatusBadGateway, "could not reach OIDC provider")
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     oidcCookie,
+		Value:    binding,
+		Path:     "/api/oidc",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   s.isSecureRequest(r),
+		MaxAge:   600,
+	})
 	http.Redirect(w, r, u, http.StatusFound)
 }
 
@@ -497,18 +681,39 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	clearOIDCCookie := func() {
+		http.SetCookie(w, &http.Cookie{
+			Name:     oidcCookie,
+			Value:    "",
+			Path:     "/api/oidc",
+			HttpOnly: true,
+			SameSite: http.SameSiteLaxMode,
+			Secure:   s.isSecureRequest(r),
+			MaxAge:   -1,
+		})
+	}
+	defer clearOIDCCookie()
 	if msg := r.URL.Query().Get("error"); msg != "" {
-		httpError(w, http.StatusUnauthorized, "OIDC login failed: "+msg)
+		s.auditAs("oidc", "auth.oidc.failed", msg, map[string]any{"provider": s.oidc.ProviderName()})
+		httpError(w, http.StatusUnauthorized, "OIDC login failed")
 		return
 	}
-	nonce, ok := s.oidcStates.take(r.URL.Query().Get("state"))
+	bindingCookie, err := r.Cookie(oidcCookie)
+	if err != nil || bindingCookie.Value == "" {
+		s.auditAs("oidc", "auth.oidc.failed", "missing_binding", map[string]any{"provider": s.oidc.ProviderName()})
+		httpError(w, http.StatusBadRequest, "OIDC session cookie is missing or expired")
+		return
+	}
+	st, ok := s.oidcStates.take(r.URL.Query().Get("state"), bindingCookie.Value)
 	if !ok {
+		s.auditAs("oidc", "auth.oidc.failed", "invalid_state", map[string]any{"provider": s.oidc.ProviderName()})
 		httpError(w, http.StatusBadRequest, "OIDC state is missing or expired")
 		return
 	}
-	claims, err := s.oidc.Exchange(r.Context(), r.URL.Query().Get("code"), s.oidcRedirectURL(r), nonce)
+	claims, err := s.oidc.ExchangeWithPKCE(r.Context(), r.URL.Query().Get("code"), s.oidcRedirectURL(r), st.nonce, st.verifier)
 	if err != nil {
-		httpError(w, http.StatusUnauthorized, err.Error())
+		s.auditAs("oidc", "auth.oidc.failed", "exchange_error", map[string]any{"provider": s.oidc.ProviderName()})
+		httpError(w, http.StatusUnauthorized, "OIDC token verification failed")
 		return
 	}
 	user, role := s.resolveOIDCIdentity(claims)
@@ -519,14 +724,36 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) resolveOIDCIdentity(claims oidc.Claims) (string, string) {
 	if s.users != nil {
-		emailTrusted := claims.EmailVerified == nil || *claims.EmailVerified
-		if emailTrusted {
+		// Require explicit email_verified == true before linking an OIDC login to a local account.
+		if claims.EmailVerified != nil && *claims.EmailVerified {
 			if u, ok := s.users.GetByEmail(claims.Email); ok {
 				return u.Name, u.Role
 			}
 		}
+		// Prevent unlinked OIDC identities from colliding with existing local usernames.
+		if _, collides := s.users.Get(claims.Username); collides {
+			return "oidc:" + claims.Username, claims.Role
+		}
 	}
 	return claims.Username, claims.Role
+}
+
+func (s *Server) isSecureRequest(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	if s.trustProxy || isLoopbackRemote(r.RemoteAddr) {
+		return strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+	}
+	return false
+}
+
+func validHostHeader(h string) bool {
+	h = strings.TrimSpace(h)
+	if h == "" || strings.ContainsAny(h, "/\\@? \t\r\n") {
+		return false
+	}
+	return true
 }
 
 func (s *Server) oidcRedirectURL(r *http.Request) string {
@@ -534,15 +761,14 @@ func (s *Server) oidcRedirectURL(r *http.Request) string {
 		return s.oidc.RedirectURL()
 	}
 	scheme := "http"
-	if r.TLS != nil {
+	if s.isSecureRequest(r) {
 		scheme = "https"
 	}
-	if proto := r.Header.Get("X-Forwarded-Proto"); proto == "http" || proto == "https" {
-		scheme = proto
-	}
 	host := r.Host
-	if forwarded := r.Header.Get("X-Forwarded-Host"); forwarded != "" {
-		host = forwarded
+	if s.trustProxy || isLoopbackRemote(r.RemoteAddr) {
+		if forwarded := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); validHostHeader(forwarded) {
+			host = forwarded
+		}
 	}
 	return scheme + "://" + host + "/api/oidc/callback"
 }
@@ -554,7 +780,7 @@ func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, token 
 		Path:     "/",
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		Secure:   r.TLS != nil,
+		Secure:   s.isSecureRequest(r),
 		MaxAge:   int(s.sess.ttl.Seconds()),
 	})
 }
@@ -567,7 +793,13 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		s.sess.revoke(c.Value)
 	}
 	http.SetCookie(w, &http.Cookie{
-		Name: sessionCookie, Value: "", Path: "/", HttpOnly: true, MaxAge: -1,
+		Name:     sessionCookie,
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   s.isSecureRequest(r),
+		MaxAge:   -1,
 	})
 	writeJSON(w, http.StatusOK, map[string]any{"authenticated": false})
 }

@@ -33,7 +33,42 @@ func (s *Server) WatchFailuresWithCooldown(ctx context.Context, interval, cooldo
 }
 
 func (s *Server) pollFailures(ctx context.Context, prev map[string]string, baseline bool, cooldown time.Duration, lastAlert map[string]time.Time, notify func(title, message string)) {
+	checkState := func(areaLabel, unitName, state string, exitCode, restarts int) {
+		key := areaLabel + "/" + unitName
+		was := prev[key]
+		prev[key] = state
+		if baseline {
+			return
+		}
+		switch {
+		case state == "failed" && was != "failed" && was != "":
+			if cooldown > 0 && time.Since(lastAlert[key]) < cooldown {
+				return
+			}
+			lastAlert[key] = time.Now()
+			msg := fmt.Sprintf("%s (scope %s) failed", unitName, areaLabel)
+			if exitCode != 0 {
+				msg += fmt.Sprintf(" — exit code %d", exitCode)
+			}
+			if restarts > 0 {
+				msg += fmt.Sprintf(", %d restarts", restarts)
+			}
+			notify("Rookery: unit failed", msg)
+		case state == "active" && was == "failed":
+			notify("Rookery: unit recovered", fmt.Sprintf("%s (scope %s) is running again", unitName, areaLabel))
+		}
+	}
 	for _, area := range s.areasSnapshot() {
+		if area.ViaAgent() {
+			units, err := area.Agent.Units(ctx, area.AgentScope)
+			if err != nil {
+				continue
+			}
+			for _, u := range units {
+				checkState(area.Label, u.Name, u.Status.Active, u.Status.ExitCode, u.Status.Restarts)
+			}
+			continue
+		}
 		found, err := discoverArea(ctx, area)
 		if err != nil {
 			continue // an unreachable scope is not a unit failure
@@ -47,30 +82,10 @@ func (s *Server) pollFailures(ctx context.Context, prev map[string]string, basel
 			continue
 		}
 		for i, d := range found {
-			key := area.Label + "/" + d.unit.Name
-			state := statuses[i].Active
-			was := prev[key]
-			prev[key] = state
-			if baseline {
-				continue
+			if i >= len(statuses) {
+				break
 			}
-			switch {
-			case state == "failed" && was != "failed" && was != "":
-				if cooldown > 0 && time.Since(lastAlert[key]) < cooldown {
-					continue
-				}
-				lastAlert[key] = time.Now()
-				msg := fmt.Sprintf("%s (scope %s) failed", d.unit.Name, area.Label)
-				if statuses[i].ExitCode != 0 {
-					msg += fmt.Sprintf(" — exit code %d", statuses[i].ExitCode)
-				}
-				if statuses[i].Restarts > 0 {
-					msg += fmt.Sprintf(", %d restarts", statuses[i].Restarts)
-				}
-				notify("Rookery: unit failed", msg)
-			case state == "active" && was == "failed":
-				notify("Rookery: unit recovered", fmt.Sprintf("%s (scope %s) is running again", d.unit.Name, area.Label))
-			}
+			checkState(area.Label, d.unit.Name, statuses[i].Active, statuses[i].ExitCode, statuses[i].Restarts)
 		}
 	}
 }

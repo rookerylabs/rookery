@@ -29,12 +29,13 @@ type Metrics struct {
 }
 
 // CPU utilization needs two /proc/stat samples; keep the previous one
-// between requests. The first reading reports -1 (unknown), the dashboard's
-// refresh supplies the delta a few seconds later.
+// between requests.
 var (
-	cpuMu     sync.Mutex
-	prevIdle  uint64
-	prevTotal uint64
+	cpuMu      sync.Mutex
+	prevIdle   uint64
+	prevTotal  uint64
+	prevCPUAt  time.Time
+	lastCPUPct = -1
 )
 
 // Network throughput also needs two samples.
@@ -43,6 +44,8 @@ var (
 	prevNetRx uint64
 	prevNetTx uint64
 	prevNetAt time.Time
+	lastNetRx = -1.0
+	lastNetTx = -1.0
 )
 
 func cpuPercent() int {
@@ -57,13 +60,18 @@ func cpuPercent() int {
 	}
 	cpuMu.Lock()
 	defer cpuMu.Unlock()
+	now := time.Now()
+	if !prevCPUAt.IsZero() && now.Sub(prevCPUAt) < 500*time.Millisecond {
+		return lastCPUPct
+	}
 	dIdle, dTotal := idle-prevIdle, total-prevTotal
 	first := prevTotal == 0
-	prevIdle, prevTotal = idle, total
+	prevIdle, prevTotal, prevCPUAt = idle, total, now
 	if first || dTotal == 0 || dIdle > dTotal {
-		return -1
+		return lastCPUPct
 	}
-	return int(100 * (dTotal - dIdle) / dTotal)
+	lastCPUPct = int(100 * (dTotal - dIdle) / dTotal)
+	return lastCPUPct
 }
 
 // fsBytes derives total and available bytes from statfs counts.
@@ -136,27 +144,32 @@ func netRates() (rxSec, txSec float64) {
 	if !ok {
 		return -1, -1
 	}
-	now := time.Now()
 	netMu.Lock()
 	defer netMu.Unlock()
+	now := time.Now()
 	if prevNetAt.IsZero() {
 		prevNetRx, prevNetTx, prevNetAt = rx, tx, now
 		return -1, -1
 	}
+	if now.Sub(prevNetAt) < 500*time.Millisecond {
+		return lastNetRx, lastNetTx
+	}
 	elapsed := now.Sub(prevNetAt).Seconds()
 	if elapsed <= 0 {
-		return -1, -1
+		return lastNetRx, lastNetTx
 	}
 	drx := float64(rx) - float64(prevNetRx)
 	dtx := float64(tx) - float64(prevNetTx)
 	// Counter may have wrapped or reset; treat negative delta as unknown.
 	if drx < 0 || dtx < 0 {
 		prevNetRx, prevNetTx, prevNetAt = rx, tx, now
+		lastNetRx, lastNetTx = -1, -1
 		return -1, -1
 	}
 	rxSec = drx / elapsed
 	txSec = dtx / elapsed
 	prevNetRx, prevNetTx, prevNetAt = rx, tx, now
+	lastNetRx, lastNetTx = rxSec, txSec
 	return rxSec, txSec
 }
 

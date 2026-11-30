@@ -586,6 +586,7 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"validation": validation})
 		return
 	}
+	s.audit(r, "unit.rollback", area.Label+"/"+name, map[string]any{"commit": short, "restart": req.Restart})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"unit":       s.unitJSONFor(r, area, name, path),
 		"content":    content,
@@ -670,6 +671,10 @@ func (s *Server) handleBulkAction(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "no units selected")
 		return
 	}
+	if len(req.Units) > 100 {
+		httpError(w, http.StatusBadRequest, "too many units in one batch (max 100)")
+		return
+	}
 	results := make([]bulkResult, 0, len(req.Units))
 	for _, ref := range req.Units {
 		res := bulkResult{Scope: ref.Scope, Name: ref.Name}
@@ -684,15 +689,19 @@ func (s *Server) handleBulkAction(w http.ResponseWriter, r *http.Request) {
 			results = append(results, res)
 			continue
 		}
-		service, _ := quadlet.ServiceName(ref.Name)
 		var err error
-		switch req.Action {
-		case "start":
-			err = s.sysd.Start(r.Context(), area.Scope, service)
-		case "stop":
-			err = s.sysd.Stop(r.Context(), area.Scope, service)
-		case "restart":
-			err = s.sysd.Restart(r.Context(), area.Scope, service)
+		if area.ViaAgent() {
+			err = area.Agent.Action(r.Context(), area.AgentScope, ref.Name, req.Action)
+		} else {
+			service, _ := quadlet.ServiceName(ref.Name)
+			switch req.Action {
+			case "start":
+				err = s.sysd.Start(r.Context(), area.Scope, service)
+			case "stop":
+				err = s.sysd.Stop(r.Context(), area.Scope, service)
+			case "restart":
+				err = s.sysd.Restart(r.Context(), area.Scope, service)
+			}
 		}
 		if err != nil {
 			res.Error = err.Error()
@@ -1139,12 +1148,22 @@ func (s *Server) scopeLabels() []string {
 }
 
 // writeFileAtomic writes via a temp file + rename in the target directory
-// so systemd's generator never sees a half-written unit. The primary dir is
-// created on demand (fresh hosts won't have ~/.config/containers/systemd).
+// so systemd's generator never sees a half-written unit.
 func writeFileAtomic(path string, data []byte) error {
+	return writeFileAtomicOwned(path, data, -1, -1)
+}
+
+func writeFileAtomicOwned(path string, data []byte, uid, gid int) error {
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	dirMode := os.FileMode(0o755)
+	if uid >= 0 {
+		dirMode = 0o700
+	}
+	if err := os.MkdirAll(dir, dirMode); err != nil {
 		return err
+	}
+	if fi, err := os.Lstat(path); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing to overwrite symlink %q", filepath.Base(path))
 	}
 	tmp, err := os.CreateTemp(dir, ".rookery-*.tmp")
 	if err != nil {
@@ -1156,7 +1175,17 @@ func writeFileAtomic(path string, data []byte) error {
 		tmp.Close()
 		return err
 	}
-	if err := tmp.Chmod(0o644); err != nil {
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		return err
+	}
+	if uid >= 0 && gid >= 0 {
+		if err := tmp.Chown(uid, gid); err != nil {
+			tmp.Close()
+			return err
+		}
+	}
+	if err := tmp.Sync(); err != nil {
 		tmp.Close()
 		return err
 	}

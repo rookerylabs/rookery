@@ -5,6 +5,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -20,7 +21,10 @@ type WsEnvelope struct {
 	Data json.RawMessage `json:"data,omitempty"`
 }
 
-const wsReadLimit = 64 * 1024 // 64 KiB inbound
+const (
+	wsReadLimit = 64 * 1024 // 64 KiB inbound
+	maxWSConns  = 64
+)
 
 // handleWS upgrades GET /api/ws to a WebSocket. Auth is already enforced
 // by Server.ServeHTTP (authRequired / readOnlyAllowed). This handler must
@@ -35,6 +39,13 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+
+	if s.wsConns.Add(1) > maxWSConns {
+		s.wsConns.Add(-1)
+		httpError(w, http.StatusServiceUnavailable, "too many open websocket connections")
+		return
+	}
+	defer s.wsConns.Add(-1)
 
 	// Accept the upgrade. Use InsecureSkipVerify is false — we validate origin above.
 	c, err := websocket.Accept(w, r, &websocket.AcceptOptions{
@@ -68,7 +79,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Keepalive: periodic websocket pings (30s). If client is dead, ping fails and we exit.
+	// Keepalive: periodic websocket pings (30s) + session liveness check.
 	go func() {
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
@@ -77,6 +88,11 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				if s.authConfigured() && !s.authenticated(r) && !s.shareAccess(r) {
+					c.Close(websocket.StatusPolicyViolation, "session expired")
+					cancel()
+					return
+				}
 				pctx, pcancel := context.WithTimeout(ctx, 10*time.Second)
 				err := c.Ping(pctx)
 				pcancel()
@@ -139,29 +155,35 @@ func mustMarshal(v any) []byte {
 	return b
 }
 
+func splitHostOnly(hostport string) string {
+	hostport = strings.TrimSpace(hostport)
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		return strings.ToLower(h)
+	}
+	return strings.ToLower(strings.TrimSuffix(strings.TrimPrefix(hostport, "["), "]"))
+}
+
 func originHostMatches(originHost, requestHost string) bool {
-	// Compare hosts case-insensitively, ignoring default ports.
-	oh := strings.ToLower(originHost)
-	rh := strings.ToLower(requestHost)
-	// Strip port if present for comparison? Use strict host equality but also handle
-	// host:port variants: compare hostnames without ports as fallback.
+	oh := strings.ToLower(strings.TrimSpace(originHost))
+	rh := strings.ToLower(strings.TrimSpace(requestHost))
+	if oh == "" || rh == "" {
+		return false
+	}
 	if oh == rh {
 		return true
 	}
-	// Also compare hostnames without ports (e.g., Origin https://example.com vs Host example.com:7665)
-	ohHost := strings.Split(oh, ":")[0]
-	rhHost := strings.Split(rh, ":")[0]
-	// If ports differ, still allow if hostnames match and request had explicit port? For strict CSWSH,
-	// we require exact host match; but to allow localhost with different ports in dev, compare hostnames.
-	// Spec says reject browser Origin from different host — so hostname comparison is correct.
-	// We also allow if both hostnames equal (port differences tolerated for same hostname).
-	if ohHost == rhHost {
-		// But if origin has explicit port and request host doesn't, still compare hostnames — allow.
-		// This keeps dev working while blocking cross-site origins.
+	// Only tolerate differing ports on loopback hosts (local dev servers);
+	// non-loopback hosts must match host and port strictly to prevent cross-port CSWSH.
+	ohHost := splitHostOnly(oh)
+	rhHost := splitHostOnly(rh)
+	if ohHost == "" || ohHost != rhHost {
+		return false
+	}
+	if ohHost == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(ohHost); ip != nil && ip.IsLoopback() {
 		return true
 	}
 	return false
-	// Note: For production, same-site means same host (including port) normally,
-	// but tolerating port differences for localhost keeps local dev from breaking.
-	// Cross-site attackers would have different hostnames, so they are still blocked.
 }

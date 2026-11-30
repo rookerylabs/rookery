@@ -4,7 +4,7 @@ LDFLAGS := -s -w -X main.version=$(VERSION)
 .PHONY: web build run test vet fmt check clean cross test-web e2e
 
 web:
-	npm --prefix web install
+	npm --prefix web ci
 	npm --prefix web run build
 
 build: web
@@ -14,9 +14,10 @@ run: build
 	./rookery
 
 test: web
-	go test ./...
+	go test -race ./...
 
 test-web:
+	npm --prefix web run typecheck
 	npm --prefix web run test
 
 vet: web

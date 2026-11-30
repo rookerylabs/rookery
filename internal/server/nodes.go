@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -16,6 +17,20 @@ import (
 	"github.com/rookerylabs/rookery/internal/rhost"
 	"github.com/rookerylabs/rookery/internal/systemd"
 )
+
+var (
+	nodeIDRe    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+	nodeColorRe = regexp.MustCompile(`^#[0-9a-fA-F]{6}$`)
+)
+
+func (s *Server) hasNode(id string) bool {
+	for _, area := range s.areasSnapshot() {
+		if areaNodeID(area) == id {
+			return true
+		}
+	}
+	return false
+}
 
 type NodeScope struct {
 	Label  string `json:"label"`
@@ -226,14 +241,7 @@ func (s *Server) handleNodeLabels(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "missing node id")
 		return
 	}
-	var known bool
-	for _, node := range s.nodeInventory(r) {
-		if node.ID == id {
-			known = true
-			break
-		}
-	}
-	if !known {
+	if !s.hasNode(id) {
 		httpError(w, http.StatusNotFound, "unknown node")
 		return
 	}
@@ -262,14 +270,7 @@ func (s *Server) handleNodeAppearance(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "missing node id")
 		return
 	}
-	var known bool
-	for _, node := range s.nodeInventory(r) {
-		if node.ID == id {
-			known = true
-			break
-		}
-	}
-	if !known {
+	if !s.hasNode(id) {
 		httpError(w, http.StatusNotFound, "unknown node")
 		return
 	}
@@ -281,11 +282,17 @@ func (s *Server) handleNodeAppearance(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	if err := appdb.PutNodeAppearance(s.users.DB(), id, strings.TrimSpace(req.Color), strings.TrimSpace(req.DisplayName)); err != nil {
+	color := strings.TrimSpace(req.Color)
+	if color != "" && !nodeColorRe.MatchString(color) {
+		httpError(w, http.StatusBadRequest, "color must be a 6-digit hex value like #12ab34")
+		return
+	}
+	displayName := strings.TrimSpace(req.DisplayName)
+	if err := appdb.PutNodeAppearance(s.users.DB(), id, color, displayName); err != nil {
 		httpError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.audit(r, "node.appearance", id, map[string]any{"color": req.Color, "displayName": req.DisplayName})
+	s.audit(r, "node.appearance", id, map[string]any{"color": color, "displayName": displayName})
 	writeJSON(w, http.StatusOK, map[string]any{"updated": true, "nodes": s.nodeInventory(r)})
 }
 
@@ -312,6 +319,14 @@ func (s *Server) handleAddNode(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "id and target are required")
 		return
 	}
+	if !nodeIDRe.MatchString(req.ID) {
+		httpError(w, http.StatusBadRequest, "invalid node id")
+		return
+	}
+	if err := rhost.ValidateTarget(req.Target); err != nil {
+		httpError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	area, err := remoteAreaFromTarget(r.Context(), req.ID, req.Target)
 	if err != nil {
 		httpError(w, http.StatusBadGateway, err.Error())
@@ -325,10 +340,13 @@ func (s *Server) handleAddNode(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	next := append(append([]Area{}, s.areas...), area)
-	s.areas = next
+	prevAreas := append([]Area(nil), s.areas...)
+	s.areas = append(append([]Area{}, s.areas...), area)
 	s.areasMu.Unlock()
 	if err := s.persistRuntimeRemotes(); err != nil {
+		s.areasMu.Lock()
+		s.areas = prevAreas
+		s.areasMu.Unlock()
 		httpError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -347,6 +365,7 @@ func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 	}
 	id := r.PathValue("id")
 	s.areasMu.Lock()
+	prevAreas := append([]Area(nil), s.areas...)
 	next := make([]Area, 0, len(s.areas))
 	removed := false
 	for _, area := range s.areas {
@@ -368,6 +387,9 @@ func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 	s.areas = next
 	s.areasMu.Unlock()
 	if err := s.persistRuntimeRemotes(); err != nil {
+		s.areasMu.Lock()
+		s.areas = prevAreas
+		s.areasMu.Unlock()
 		httpError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -406,6 +428,8 @@ func groupedRemoteScope(scope string) bool {
 }
 
 func (s *Server) remotesLocked() bool {
+	s.settingsMu.RLock()
+	defer s.settingsMu.RUnlock()
 	for _, group := range s.settings {
 		for _, item := range group.Items {
 			if item.Key == "remotes" {
@@ -428,6 +452,10 @@ func (s *Server) persistRuntimeRemotes() error {
 		entries = append(entries, area.Label+"="+area.Scope.SSH)
 	}
 	value := strings.Join(entries, ",")
+	if err := appdb.PutSetting(s.users.DB(), "remotes", value); err != nil {
+		return err
+	}
+	s.settingsMu.Lock()
 	for gi := range s.settings {
 		for ii := range s.settings[gi].Items {
 			if s.settings[gi].Items[ii].Key == "remotes" {
@@ -437,7 +465,8 @@ func (s *Server) persistRuntimeRemotes() error {
 			}
 		}
 	}
-	return appdb.PutSetting(s.users.DB(), "remotes", value)
+	s.settingsMu.Unlock()
+	return nil
 }
 
 // agentHostMetrics maps agent API HostMetrics (≥ v0.6.0) into hostinfo.Metrics.

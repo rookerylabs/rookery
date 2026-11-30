@@ -3,5 +3,8 @@
 /web/dist/
 /web/node_modules/
 *.tmp
+/test-results/
 /web/test-results/
 /web/playwright-report/
+/.fusion/
+/.worktrees/

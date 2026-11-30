@@ -11,12 +11,51 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/rookerylabs/rookery/internal/appdb"
 	"github.com/rookerylabs/rookery/internal/quadlet"
 )
+
+const (
+	maxBackupFiles      = 500
+	maxBackupEntryBytes = 32 << 20
+	maxBackupTotalBytes = 64 << 20
+)
+
+var allowedRestoreColumns = map[string][]string{
+	"users":             {"username", "email", "role", "salt", "hash", "must_change_password", "must_set_email", "created_at", "updated_at"},
+	"settings":          {"key", "value_json", "source", "updated_at"},
+	"setting_overrides": {"key", "value_json", "source", "locked", "updated_at"},
+	"node_metadata":     {"node_id", "labels_json", "color", "display_name", "updated_at"},
+	"policy_waivers":    {"key", "reason", "created_by", "created_at"},
+	"audit_events":      {"id", "actor", "action", "target", "detail_json", "created_at"},
+}
+
+func snapshotAppDB(db *sql.DB) ([]byte, error) {
+	tmpDir, err := os.MkdirTemp("", "rookery-backup-*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(tmpDir)
+	snapPath := filepath.Join(tmpDir, "rookery.db")
+	// VACUUM INTO produces a consistent, WAL-checkpointed snapshot file.
+	if _, err := db.Exec(`VACUUM INTO ?`, snapPath); err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(snapPath, 0o600); err != nil {
+		return nil, err
+	}
+	// Strip ephemeral sessions from the backup archive.
+	if snapDB, err := appdb.Open(snapPath); err == nil {
+		_, _ = snapDB.Exec(`DELETE FROM sessions`)
+		_, _ = snapDB.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+		_ = snapDB.Close()
+	}
+	return os.ReadFile(snapPath)
+}
 
 type backupManifest struct {
 	CreatedAt string            `json:"createdAt"`
@@ -37,8 +76,8 @@ func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
 	defer tw.Close()
 
 	manifest := backupManifest{CreatedAt: time.Now().UTC().Format(time.RFC3339), Version: s.version, Nodes: s.nodeInventory(r), SHA256: map[string]string{}}
-	if s.users != nil && s.users.Path() != "" {
-		if data, err := os.ReadFile(s.users.Path()); err == nil {
+	if s.users != nil && s.users.DB() != nil {
+		if data, err := snapshotAppDB(s.users.DB()); err == nil {
 			p := "rookery/rookery.db"
 			if err := writeTarFile(tw, p, data, 0o600); err == nil {
 				manifest.Files = append(manifest.Files, p)
@@ -143,13 +182,14 @@ func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
 }
 
 func readBackupArchive(src io.Reader) (map[string][]byte, backupManifest, error) {
-	gz, err := gzip.NewReader(src)
+	gz, err := gzip.NewReader(io.LimitReader(src, maxBackupTotalBytes))
 	if err != nil {
 		return nil, backupManifest{}, fmt.Errorf("backup must be a tar.gz archive")
 	}
 	defer gz.Close()
 	tr := tar.NewReader(gz)
 	files := map[string][]byte{}
+	var totalBytes int64
 	for {
 		h, err := tr.Next()
 		if err == io.EOF {
@@ -161,13 +201,23 @@ func readBackupArchive(src io.Reader) (map[string][]byte, backupManifest, error)
 		if h.Typeflag != tar.TypeReg {
 			continue
 		}
+		if len(files) >= maxBackupFiles {
+			return nil, backupManifest{}, fmt.Errorf("backup archive exceeds maximum file count (%d)", maxBackupFiles)
+		}
 		clean := path.Clean(h.Name)
-		if clean == "." || strings.HasPrefix(clean, "../") || path.IsAbs(clean) {
+		if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || path.IsAbs(clean) {
 			return nil, backupManifest{}, fmt.Errorf("unsafe archive path %q", h.Name)
 		}
-		data, err := io.ReadAll(io.LimitReader(tr, 64<<20))
+		data, err := io.ReadAll(io.LimitReader(tr, maxBackupEntryBytes+1))
 		if err != nil {
 			return nil, backupManifest{}, err
+		}
+		if int64(len(data)) > maxBackupEntryBytes {
+			return nil, backupManifest{}, fmt.Errorf("archive entry %q exceeds maximum size", clean)
+		}
+		totalBytes += int64(len(data))
+		if totalBytes > maxBackupTotalBytes {
+			return nil, backupManifest{}, fmt.Errorf("backup archive exceeds maximum decompressed size (%d bytes)", maxBackupTotalBytes)
 		}
 		files[clean] = data
 	}
@@ -240,18 +290,41 @@ func (s *Server) restoreChanges(r *http.Request, files map[string][]byte, manife
 	return changes, nil
 }
 
+type sqlQuerier interface {
+	Query(query string, args ...any) (*sql.Rows, error)
+	QueryRow(query string, args ...any) *sql.Row
+}
+
+func tableColumns(db sqlQuerier, table string) (map[string]bool, error) {
+	// table is always from the hardcoded allowlist.
+	rows, err := db.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	cols := map[string]bool{}
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt any
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			return nil, err
+		}
+		cols[name] = true
+	}
+	return cols, rows.Err()
+}
+
 func restoreAppDB(current *sql.DB, data []byte) error {
-	tmp, err := os.CreateTemp("", "rookery-restore-*.db")
+	tmpDir, err := os.MkdirTemp("", "rookery-restore-*")
 	if err != nil {
 		return err
 	}
-	tmpPath := tmp.Name()
-	defer os.Remove(tmpPath)
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
+	defer os.RemoveAll(tmpDir)
+	tmpPath := filepath.Join(tmpDir, "restore.db")
+	if err := os.WriteFile(tmpPath, data, 0o600); err != nil {
 		return err
 	}
 	src, err := appdb.Open(tmpPath)
@@ -267,16 +340,29 @@ func restoreAppDB(current *sql.DB, data []byte) error {
 	defer tx.Rollback()
 	_, _ = tx.Exec(`DELETE FROM sessions`)
 	for _, table := range tables {
-		if !tableExists(src, table) || !tableExists(current, table) {
+		if !tableExists(src, table) || !tableExists(tx, table) {
 			continue
 		}
-		rows, err := src.Query(`SELECT * FROM ` + table)
+		srcCols, err := tableColumns(src, table)
 		if err != nil {
 			return err
 		}
-		cols, err := rows.Columns()
+		curCols, err := tableColumns(tx, table)
 		if err != nil {
-			rows.Close()
+			return err
+		}
+		var cols []string
+		for _, col := range allowedRestoreColumns[table] {
+			if srcCols[col] && curCols[col] {
+				cols = append(cols, col)
+			}
+		}
+		if len(cols) == 0 {
+			continue
+		}
+		colList := strings.Join(cols, ",")
+		rows, err := src.Query(`SELECT ` + colList + ` FROM ` + table)
+		if err != nil {
 			return err
 		}
 		if _, err := tx.Exec(`DELETE FROM ` + table); err != nil {
@@ -284,7 +370,7 @@ func restoreAppDB(current *sql.DB, data []byte) error {
 			return err
 		}
 		placeholders := strings.TrimRight(strings.Repeat("?,", len(cols)), ",")
-		insert := `INSERT INTO ` + table + `(` + strings.Join(cols, ",") + `) VALUES (` + placeholders + `)`
+		insert := `INSERT INTO ` + table + `(` + colList + `) VALUES (` + placeholders + `)`
 		for rows.Next() {
 			vals := make([]any, len(cols))
 			ptrs := make([]any, len(cols))
@@ -309,7 +395,7 @@ func restoreAppDB(current *sql.DB, data []byte) error {
 	return tx.Commit()
 }
 
-func tableExists(db *sql.DB, table string) bool {
+func tableExists(db sqlQuerier, table string) bool {
 	var name string
 	err := db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name = ?`, table).Scan(&name)
 	return err == nil

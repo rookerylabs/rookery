@@ -10,7 +10,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -77,8 +80,50 @@ type Client struct {
 	http *http.Client
 }
 
+func isBlockedMetadataIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	return ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()
+}
+
+func safeDialContext(allowLoopback bool) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		for _, ip := range ips {
+			if isBlockedMetadataIP(ip.IP) {
+				return nil, fmt.Errorf("blocked registry address %s", ip.IP)
+			}
+			if !allowLoopback && ip.IP.IsLoopback() {
+				return nil, fmt.Errorf("blocked loopback address %s", ip.IP)
+			}
+		}
+		return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+	}
+}
+
 func NewClient() *Client {
-	return &Client{http: &http.Client{Timeout: 20 * time.Second}}
+	return &Client{http: &http.Client{
+		Timeout: 20 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("too many redirects")
+			}
+			// Never forward Authorization headers across different hosts on redirect.
+			if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+				req.Header.Del("Authorization")
+			}
+			return nil
+		},
+	}}
 }
 
 // ResolveDigest returns the manifest digest the registry currently serves
@@ -92,18 +137,19 @@ func (c *Client) ResolveDigestWithBasic(ctx context.Context, image, username, pa
 	if err != nil {
 		return "", err
 	}
-	url := fmt.Sprintf("%s://%s/v2/%s/manifests/%s", ref.scheme(), ref.Host, ref.Repo, ref.Tag)
+	allowLoopback := ref.scheme() == "http"
+	u := fmt.Sprintf("%s://%s/v2/%s/manifests/%s", ref.scheme(), ref.Host, ref.Repo, ref.Tag)
 
-	digest, status, challenge, err := c.headManifest(ctx, url, "", username, password)
+	digest, status, challenge, err := c.headManifest(ctx, u, "", username, password, allowLoopback)
 	if err != nil {
 		return "", err
 	}
 	if status == http.StatusUnauthorized && challenge != "" {
-		token, err := c.fetchToken(ctx, challenge, ref.Repo, username, password)
+		token, err := c.fetchToken(ctx, challenge, ref, username, password, allowLoopback)
 		if err != nil {
 			return "", err
 		}
-		digest, status, _, err = c.headManifest(ctx, url, token, "", "")
+		digest, status, _, err = c.headManifest(ctx, u, token, "", "", allowLoopback)
 		if err != nil {
 			return "", err
 		}
@@ -120,8 +166,19 @@ func (c *Client) ResolveDigestWithBasic(ctx context.Context, image, username, pa
 	return digest, nil
 }
 
-func (c *Client) headManifest(ctx context.Context, url, token, username, password string) (digest string, status int, challenge string, err error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodHead, url, nil)
+func (c *Client) clientFor(allowLoopback bool) *http.Client {
+	if c.http != nil && c.http.Transport != nil {
+		return c.http
+	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.DialContext = safeDialContext(allowLoopback)
+	cl := *c.http
+	cl.Transport = tr
+	return &cl
+}
+
+func (c *Client) headManifest(ctx context.Context, rawURL, token, username, password string, allowLoopback bool) (digest string, status int, challenge string, err error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, rawURL, nil)
 	if err != nil {
 		return "", 0, "", err
 	}
@@ -131,7 +188,7 @@ func (c *Client) headManifest(ctx context.Context, url, token, username, passwor
 	} else if username != "" {
 		req.SetBasicAuth(username, password)
 	}
-	resp, err := c.http.Do(req)
+	resp, err := c.clientFor(allowLoopback).Do(req)
 	if err != nil {
 		return "", 0, "", err
 	}
@@ -139,38 +196,52 @@ func (c *Client) headManifest(ctx context.Context, url, token, username, passwor
 	return resp.Header.Get("Docker-Content-Digest"), resp.StatusCode, resp.Header.Get("WWW-Authenticate"), nil
 }
 
-// fetchToken performs the anonymous bearer-token dance described by the
-// WWW-Authenticate challenge.
-func (c *Client) fetchToken(ctx context.Context, challenge, repo, username, password string) (string, error) {
+// fetchToken performs the bearer-token dance described by the WWW-Authenticate
+// challenge, validating the realm URL to prevent SSRF and credential leaks.
+func (c *Client) fetchToken(ctx context.Context, challenge string, ref Ref, username, password string, allowLoopback bool) (string, error) {
 	params := parseChallenge(challenge)
 	realm := params["realm"]
 	if realm == "" {
-		return "", fmt.Errorf("unsupported auth challenge %q", challenge)
+		return "", fmt.Errorf("unsupported auth challenge")
 	}
-	url := realm + "?scope=repository:" + repo + ":pull"
+	realmURL, err := url.Parse(realm)
+	if err != nil || realmURL.Host == "" {
+		return "", fmt.Errorf("invalid auth realm URL")
+	}
+	if realmURL.Scheme != "https" && !(allowLoopback && realmURL.Scheme == "http") {
+		return "", fmt.Errorf("auth realm must use https")
+	}
+	q := realmURL.Query()
+	q.Set("scope", "repository:"+ref.Repo+":pull")
 	if service := params["service"]; service != "" {
-		url += "&service=" + service
+		q.Set("service", service)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	realmURL.RawQuery = q.Encode()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, realmURL.String(), nil)
 	if err != nil {
 		return "", err
 	}
 	if username != "" {
 		req.SetBasicAuth(username, password)
 	}
-	resp, err := c.http.Do(req)
+	tokenClient := *c.clientFor(allowLoopback)
+	tokenClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	resp, err := tokenClient.Do(req)
 	if err != nil {
 		return "", err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("token endpoint %s: status %d", realm, resp.StatusCode)
+		return "", fmt.Errorf("token endpoint returned status %d", resp.StatusCode)
 	}
 	var body struct {
 		Token       string `json:"token"`
 		AccessToken string `json:"access_token"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&body); err != nil {
 		return "", err
 	}
 	if body.Token != "" {

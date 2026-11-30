@@ -42,10 +42,13 @@ func Discover(dirs []string) ([]UnitFile, error) {
 			return nil, err
 		}
 		for _, e := range entries {
-			if e.IsDir() {
+			if e.IsDir() || e.Type()&fs.ModeSymlink != 0 {
 				continue
 			}
 			name := e.Name()
+			if CheckName(name) != nil {
+				continue
+			}
 			kind := KindFromName(name)
 			if kind == "" || seen[name] {
 				continue

@@ -10,6 +10,7 @@ package agent
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -23,6 +24,8 @@ import (
 	"github.com/rookerylabs/rookery/internal/quadlet"
 )
 
+const maxAgentResponseBytes = 16 << 20 // 16 MiB cap on agent responses
+
 // Client talks to one rookery-agent (one host).
 type Client struct {
 	base  string
@@ -30,15 +33,23 @@ type Client struct {
 	http  *http.Client
 }
 
-// New returns a client for the agent at baseURL (e.g. http://10.0.0.5:7666),
+// New returns a client for the agent at baseURL (e.g. https://10.0.0.5:7666),
 // authenticating with token.
 func New(baseURL, token string) *Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 	return &Client{
 		base:  strings.TrimRight(baseURL, "/"),
 		token: token,
 		// 15s: a loaded small host (CPU steal, cold socket activation) can
 		// take ~9s to answer /v1/scopes; 10s was routinely just too tight.
-		http: &http.Client{Timeout: 15 * time.Second},
+		http: &http.Client{
+			Timeout:   15 * time.Second,
+			Transport: tr,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 	}
 }
 
@@ -65,7 +76,7 @@ func (c *Client) do(ctx context.Context, method, path string, out any) error {
 	if out == nil {
 		return nil
 	}
-	return json.NewDecoder(resp.Body).Decode(out)
+	return json.NewDecoder(io.LimitReader(resp.Body, maxAgentResponseBytes)).Decode(out)
 }
 
 // Scopes discovers the host's scopes (system + each user).
@@ -137,7 +148,7 @@ func (c *Client) Action(ctx context.Context, scope, unit, action string) error {
 		return fmt.Errorf("unknown action %q", action)
 	}
 	var res api.ActionResult
-	if err := c.do(ctx, http.MethodPost, scoped(api.PathUnitsPrefix+unit+"/"+action, scope), &res); err != nil {
+	if err := c.do(ctx, http.MethodPost, scoped(api.PathUnitsPrefix+url.PathEscape(unit)+"/"+url.PathEscape(action), scope), &res); err != nil {
 		return err
 	}
 	if !res.OK {
@@ -170,29 +181,29 @@ func (c *Client) raw(ctx context.Context, method, path string, body []byte) ([]b
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return nil, fmt.Errorf("agent %s %s: %s: %s", method, path, resp.Status, bytes.TrimSpace(b))
 	}
-	return io.ReadAll(resp.Body)
+	return io.ReadAll(io.LimitReader(resp.Body, maxAgentResponseBytes))
 }
 
 // UnitFile returns the raw Quadlet file contents for a unit in a scope.
 func (c *Client) UnitFile(ctx context.Context, scope, name string) ([]byte, error) {
-	return c.raw(ctx, http.MethodGet, scoped(api.UnitFileURL(name), scope), nil)
+	return c.raw(ctx, http.MethodGet, scoped(api.UnitFileURL(url.PathEscape(name)), scope), nil)
 }
 
 // WriteUnitFile writes a unit's contents in a scope and daemon-reloads there.
 func (c *Client) WriteUnitFile(ctx context.Context, scope, name string, data []byte) error {
-	_, err := c.raw(ctx, http.MethodPut, scoped(api.UnitFileURL(name), scope), data)
+	_, err := c.raw(ctx, http.MethodPut, scoped(api.UnitFileURL(url.PathEscape(name)), scope), data)
 	return err
 }
 
 // DeleteUnitFile removes a unit file in a scope and daemon-reloads there.
 func (c *Client) DeleteUnitFile(ctx context.Context, scope, name string) error {
-	_, err := c.raw(ctx, http.MethodDelete, scoped(api.UnitFileURL(name), scope), nil)
+	_, err := c.raw(ctx, http.MethodDelete, scoped(api.UnitFileURL(url.PathEscape(name)), scope), nil)
 	return err
 }
 
 // Validate dry-runs content through the agent host's own Quadlet generator.
 func (c *Client) Validate(ctx context.Context, scope, name string, content []byte) (quadlet.ValidationResult, error) {
-	path := scoped(api.UnitValidateURL(name), scope)
+	path := scoped(api.UnitValidateURL(url.PathEscape(name)), scope)
 	b, err := c.raw(ctx, http.MethodPost, path, content)
 	if err != nil {
 		return quadlet.ValidationResult{}, err
@@ -220,6 +231,6 @@ func (c *Client) Logs(ctx context.Context, scope, name string, lines int, since 
 	if since != "" {
 		q.Set("since", since)
 	}
-	b, err := c.raw(ctx, http.MethodGet, api.UnitLogsURL(name)+"?"+q.Encode(), nil)
+	b, err := c.raw(ctx, http.MethodGet, api.UnitLogsURL(url.PathEscape(name))+"?"+q.Encode(), nil)
 	return string(b), err
 }

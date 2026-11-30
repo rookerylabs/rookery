@@ -2,36 +2,121 @@ package server
 
 import (
 	"context"
+	"fmt"
+	"io/fs"
 	"os"
+	"os/user"
 	"path"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/rookerylabs/rookery/internal/quadlet"
 	"github.com/rookerylabs/rookery/internal/rhost"
 )
 
-// This file is the one place that knows whether an area's unit files live
-// on this machine or across ssh; everything above it just says "read the
-// unit in this area".
+// verifyLocalUserPath ensures that when a rootful Rookery accesses a local
+// rootless user's Quadlet directory, no component under the user's home is a
+// symlink (preventing local users from redirecting root reads/writes to
+// privileged paths).
+func verifyLocalUserPath(area Area, target string) error {
+	if !area.LocalRootless() || os.Geteuid() != 0 {
+		return nil
+	}
+	if area.Scope.User == "" {
+		return nil
+	}
+	u, err := user.Lookup(area.Scope.User)
+	if err != nil {
+		return err
+	}
+	wantUID, err := strconv.Atoi(u.Uid)
+	if err != nil {
+		return err
+	}
+	rel, err := filepath.Rel(u.HomeDir, target)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("path %q escapes user home", target)
+	}
+	cur := u.HomeDir
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		fi, err := os.Lstat(cur)
+		if os.IsNotExist(err) {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		if fi.Mode()&fs.ModeSymlink != 0 {
+			return fmt.Errorf("refusing symlink in user scope: %s", cur)
+		}
+		if st, ok := fi.Sys().(*syscall.Stat_t); ok && int(st.Uid) != wantUID {
+			return fmt.Errorf("unexpected owner on %s", cur)
+		}
+	}
+	return nil
+}
+
+func readRegularFileNoSymlink(p string) ([]byte, error) {
+	fi, err := os.Lstat(p)
+	if err != nil {
+		return nil, err
+	}
+	if fi.Mode()&fs.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("refusing non-regular file %q", filepath.Base(p))
+	}
+	root, err := os.OpenRoot(filepath.Dir(p))
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	return root.ReadFile(filepath.Base(p))
+}
 
 func areaReadFile(ctx context.Context, area Area, p string) ([]byte, error) {
 	if !area.Remote() {
-		return os.ReadFile(p)
+		if err := verifyLocalUserPath(area, p); err != nil {
+			return nil, err
+		}
+		return readRegularFileNoSymlink(p)
 	}
 	return rhost.ReadFile(ctx, area.Scope.SSH, p)
 }
 
 func areaWriteFile(ctx context.Context, area Area, p string, data []byte) error {
 	if !area.Remote() {
-		return writeFileAtomic(p, data)
+		if err := verifyLocalUserPath(area, p); err != nil {
+			return err
+		}
+		uid, gid := -1, -1
+		if area.LocalRootless() && os.Geteuid() == 0 && area.Scope.User != "" {
+			if u, err := user.Lookup(area.Scope.User); err == nil {
+				if parsedUID, err1 := strconv.Atoi(u.Uid); err1 == nil {
+					if parsedGID, err2 := strconv.Atoi(u.Gid); err2 == nil {
+						uid, gid = parsedUID, parsedGID
+					}
+				}
+			}
+		}
+		return writeFileAtomicOwned(p, data, uid, gid)
 	}
 	return rhost.WriteFileAtomic(ctx, area.Scope.SSH, p, data)
 }
 
 func areaRemove(ctx context.Context, area Area, p string) error {
 	if !area.Remote() {
+		if err := verifyLocalUserPath(area, p); err != nil {
+			return err
+		}
+		if fi, err := os.Lstat(p); err == nil && fi.Mode()&fs.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to remove symlink %q", filepath.Base(p))
+		}
 		return os.Remove(p)
 	}
 	return rhost.Remove(ctx, area.Scope.SSH, p)
@@ -39,8 +124,14 @@ func areaRemove(ctx context.Context, area Area, p string) error {
 
 func areaExists(ctx context.Context, area Area, p string) (bool, error) {
 	if !area.Remote() {
-		_, err := os.Stat(p)
+		if err := verifyLocalUserPath(area, p); err != nil {
+			return false, err
+		}
+		fi, err := os.Lstat(p)
 		if err == nil {
+			if fi.Mode()&fs.ModeSymlink != 0 {
+				return false, fmt.Errorf("refusing symlink %q", filepath.Base(p))
+			}
 			return true, nil
 		}
 		if os.IsNotExist(err) {
@@ -63,13 +154,18 @@ type discovered struct {
 // the first directory containing a name wins.
 func discoverArea(ctx context.Context, area Area) ([]discovered, error) {
 	if !area.Remote() {
+		for _, dir := range area.Dirs {
+			if err := verifyLocalUserPath(area, dir); err != nil {
+				return nil, err
+			}
+		}
 		units, err := quadlet.Discover(area.Dirs)
 		if err != nil {
 			return nil, err
 		}
 		out := make([]discovered, len(units))
 		for i, u := range units {
-			data, _ := os.ReadFile(u.Path)
+			data, _ := readRegularFileNoSymlink(u.Path)
 			out[i] = discovered{unit: u, data: data}
 		}
 		return out, nil

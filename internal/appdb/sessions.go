@@ -13,11 +13,13 @@ type Session struct {
 	LastSeenAt time.Time
 }
 
+const sessionTimeFormat = "2006-01-02T15:04:05.000000000Z"
+
 func PutSession(db *sql.DB, idHash, username, role string, expiresAt, lastSeenAt time.Time) error {
 	_, err := db.Exec(`INSERT INTO sessions(id_hash, username, role, expires_at, last_seen_at)
 VALUES (?, ?, ?, ?, ?)
 ON CONFLICT(id_hash) DO UPDATE SET username = excluded.username, role = excluded.role, expires_at = excluded.expires_at, last_seen_at = excluded.last_seen_at`,
-		idHash, username, role, expiresAt.UTC().Format(time.RFC3339Nano), lastSeenAt.UTC().Format(time.RFC3339Nano))
+		idHash, username, role, expiresAt.UTC().Format(sessionTimeFormat), lastSeenAt.UTC().Format(sessionTimeFormat))
 	return err
 }
 
@@ -55,6 +57,6 @@ func DeleteUserSessions(db *sql.DB, username, exceptHash string) error {
 }
 
 func DeleteExpiredSessions(db *sql.DB, now time.Time) error {
-	_, err := db.Exec(`DELETE FROM sessions WHERE expires_at <= ?`, now.UTC().Format(time.RFC3339Nano))
+	_, err := db.Exec(`DELETE FROM sessions WHERE expires_at <= ?`, now.UTC().Format(sessionTimeFormat))
 	return err
 }

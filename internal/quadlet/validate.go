@@ -31,17 +31,31 @@ var GeneratorCandidates = []string{
 // returns "" if Podman's generator is not installed.
 func FindGenerator() string {
 	for _, p := range GeneratorCandidates {
-		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+		if st, err := os.Stat(p); err == nil && !st.IsDir() && st.Mode()&0o111 != 0 {
 			return p
 		}
 	}
 	return ""
 }
 
+func sanitizedEnv() []string {
+	var out []string
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "ROOKERY_") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
 // Validate writes content to a temp dir and runs the host generator over it
 // in -dryrun mode. If no generator is installed, the result is marked
 // unavailable (and Valid=true so callers may proceed with a warning).
 func Validate(ctx context.Context, userScope bool, fileName, content string) (ValidationResult, error) {
+	if err := CheckName(fileName); err != nil {
+		return ValidationResult{}, err
+	}
 	gen := FindGenerator()
 	if gen == "" {
 		return ValidationResult{Available: false, Valid: true, Output: "podman quadlet generator not found on this host; skipping validation", Stage: "generator"}, nil
@@ -51,7 +65,7 @@ func Validate(ctx context.Context, userScope bool, fileName, content string) (Va
 		return ValidationResult{}, err
 	}
 	defer os.RemoveAll(dir)
-	if err := os.WriteFile(filepath.Join(dir, fileName), []byte(content), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, fileName), []byte(content), 0o600); err != nil {
 		return ValidationResult{}, err
 	}
 
@@ -60,7 +74,7 @@ func Validate(ctx context.Context, userScope bool, fileName, content string) (Va
 		args = append(args, "-user")
 	}
 	cmd := exec.CommandContext(ctx, gen, args...)
-	cmd.Env = append(os.Environ(), "QUADLET_UNIT_DIRS="+dir)
+	cmd.Env = append(sanitizedEnv(), "QUADLET_UNIT_DIRS="+dir)
 	out, err := cmd.CombinedOutput()
 	output := strings.TrimSpace(string(out))
 	res := ValidationResult{Available: true, Generator: gen, Output: output, Stage: "generator", Issues: ParseDiagnostics(fileName, output)}

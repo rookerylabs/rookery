@@ -52,6 +52,26 @@ func SocketPathForUID(uid int) string {
 	return fmt.Sprintf("/run/user/%d/podman/podman.sock", uid)
 }
 
+const maxPodmanReadBytes = 16 << 20
+
+func validResourceName(allowSlash bool, name string) error {
+	if name == "" || strings.Contains(name, "..") || strings.ContainsAny(name, "?#\\ \t\r\n") {
+		return fmt.Errorf("invalid resource name %q", name)
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("invalid resource name %q", name)
+		}
+	}
+	if !allowSlash && strings.Contains(name, "/") {
+		return fmt.Errorf("invalid resource name %q", name)
+	}
+	if strings.HasPrefix(name, "/") {
+		return fmt.Errorf("invalid resource name %q", name)
+	}
+	return nil
+}
+
 // New returns a client for the socket at path.
 func New(path string) *Client {
 	transport := &http.Transport{
@@ -60,9 +80,12 @@ func New(path string) *Client {
 			return d.DialContext(ctx, "unix", path)
 		},
 	}
+	noRedirect := func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
 	return &Client{
-		http:     &http.Client{Timeout: 10 * time.Second, Transport: transport},
-		pullHTTP: &http.Client{Timeout: 15 * time.Minute, Transport: transport},
+		http:     &http.Client{Timeout: 10 * time.Second, Transport: transport, CheckRedirect: noRedirect},
+		pullHTTP: &http.Client{Timeout: 15 * time.Minute, Transport: transport, CheckRedirect: noRedirect},
 	}
 }
 
@@ -183,12 +206,15 @@ func (c *Client) Stats(ctx context.Context) ([]ContainerStats, error) {
 // InspectContainer returns the raw inspect JSON for a container; the
 // convert package extracts what it needs from it.
 func (c *Client) InspectContainer(ctx context.Context, nameOrID string) ([]byte, error) {
+	if err := validResourceName(false, nameOrID); err != nil {
+		return nil, err
+	}
 	resp, err := c.get(ctx, "/containers/"+url.PathEscape(nameOrID)+"/json")
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	return io.ReadAll(resp.Body)
+	return io.ReadAll(io.LimitReader(resp.Body, maxPodmanReadBytes))
 }
 
 func (c *Client) StopContainer(ctx context.Context, nameOrID string) error {
@@ -375,13 +401,22 @@ func (c *Client) Images(ctx context.Context) ([]ImageSummary, error) {
 // InspectNetwork/Volume/Image return the raw inspect JSON for the object; the
 // server extracts the display fields it needs (mirrors InspectContainer).
 func (c *Client) InspectNetwork(ctx context.Context, name string) ([]byte, error) {
-	return c.inspect(ctx, "/networks/"+name+"/json")
+	if err := validResourceName(false, name); err != nil {
+		return nil, err
+	}
+	return c.inspect(ctx, "/networks/"+url.PathEscape(name)+"/json")
 }
 func (c *Client) InspectVolume(ctx context.Context, name string) ([]byte, error) {
-	return c.inspect(ctx, "/volumes/"+name+"/json")
+	if err := validResourceName(false, name); err != nil {
+		return nil, err
+	}
+	return c.inspect(ctx, "/volumes/"+url.PathEscape(name)+"/json")
 }
 func (c *Client) InspectImage(ctx context.Context, name string) ([]byte, error) {
-	return c.inspect(ctx, "/images/"+name+"/json")
+	if err := validResourceName(true, name); err != nil {
+		return nil, err
+	}
+	return c.inspect(ctx, "/images/"+url.PathEscape(name)+"/json")
 }
 func (c *Client) inspect(ctx context.Context, path string) ([]byte, error) {
 	resp, err := c.get(ctx, path)
@@ -389,7 +424,7 @@ func (c *Client) inspect(ctx context.Context, path string) ([]byte, error) {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	return io.ReadAll(resp.Body)
+	return io.ReadAll(io.LimitReader(resp.Body, maxPodmanReadBytes))
 }
 
 // Usage flags which networks/volumes/images are referenced, keyed by name (and
@@ -466,16 +501,24 @@ func (c *Client) delete(ctx context.Context, path string) error {
 	return nil
 }
 
-// RemoveNetwork / RemoveVolume / RemoveImage delete a podman object. An image
-// name may carry a repo path with slashes, which podman's greedy route accepts.
+// RemoveNetwork / RemoveVolume / RemoveImage delete a podman object.
 func (c *Client) RemoveNetwork(ctx context.Context, name string) error {
-	return c.delete(ctx, "/networks/"+name)
+	if err := validResourceName(false, name); err != nil {
+		return err
+	}
+	return c.delete(ctx, "/networks/"+url.PathEscape(name))
 }
 func (c *Client) RemoveVolume(ctx context.Context, name string) error {
-	return c.delete(ctx, "/volumes/"+name)
+	if err := validResourceName(false, name); err != nil {
+		return err
+	}
+	return c.delete(ctx, "/volumes/"+url.PathEscape(name))
 }
 func (c *Client) RemoveImage(ctx context.Context, name string) error {
-	return c.delete(ctx, "/images/"+name)
+	if err := validResourceName(true, name); err != nil {
+		return err
+	}
+	return c.delete(ctx, "/images/"+url.PathEscape(name))
 }
 
 // PruneImages removes dangling images and returns the bytes reclaimed.

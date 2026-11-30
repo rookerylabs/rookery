@@ -20,9 +20,10 @@ func InstallShim(t *testing.T) {
 	dir := t.TempDir()
 	shim := filepath.Join(dir, "fakessh")
 	script := `#!/bin/sh
-# skip ssh options (-o value pairs and lone flags)
+# skip ssh options (-o value pairs and lone flags) up to --
 while [ $# -gt 0 ]; do
   case "$1" in
+    --) shift; break ;;
     -o) shift 2 ;;
     -*) shift ;;
     *) break ;;

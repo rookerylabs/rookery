@@ -222,12 +222,37 @@ func buildResourceDetail(kind, name string, raw []byte, containers []containerRe
 	return fields, usedBy
 }
 
+func validResourceParam(kind, name string) error {
+	if kind != "network" && kind != "volume" && kind != "image" {
+		return fmt.Errorf("unknown resource kind %q", kind)
+	}
+	if name == "" || strings.Contains(name, "..") || strings.ContainsAny(name, "?#\\ \t\r\n") {
+		return fmt.Errorf("invalid resource name")
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("invalid resource name")
+		}
+	}
+	if kind != "image" && strings.Contains(name, "/") {
+		return fmt.Errorf("invalid resource name")
+	}
+	if strings.HasPrefix(name, "/") {
+		return fmt.Errorf("invalid resource name")
+	}
+	return nil
+}
+
 // handleInspectResource returns display fields + "used by" for one resource,
 // via s.pod for the local rootful scope or the agent for remote/rootless scopes.
 func (s *Server) handleInspectResource(w http.ResponseWriter, r *http.Request) {
 	scope, kind, name := r.URL.Query().Get("scope"), r.URL.Query().Get("kind"), r.URL.Query().Get("name")
 	if scope == "" || kind == "" || name == "" {
 		httpError(w, http.StatusBadRequest, "scope, kind, and name are required")
+		return
+	}
+	if err := validResourceParam(kind, name); err != nil {
+		httpError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	var area *Area
@@ -298,6 +323,10 @@ func (s *Server) handleDeleteResource(w http.ResponseWriter, r *http.Request) {
 	name := r.URL.Query().Get("name")
 	if scope == "" || kind == "" || name == "" {
 		httpError(w, http.StatusBadRequest, "scope, kind, and name are required")
+		return
+	}
+	if err := validResourceParam(kind, name); err != nil {
+		httpError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	var area *Area

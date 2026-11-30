@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"os/user"
 	"strconv"
@@ -50,8 +51,20 @@ type Runner interface {
 
 type execRunner struct{}
 
+func sanitizedEnv() []string {
+	var out []string
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "ROOKERY_") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
 func (execRunner) Run(ctx context.Context, name string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Env = sanitizedEnv()
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -60,7 +73,7 @@ func (execRunner) Run(ctx context.Context, name string, args ...string) (string,
 		if msg == "" {
 			msg = err.Error()
 		}
-		return stdout.String(), fmt.Errorf("%s %s: %s", name, strings.Join(args, " "), msg)
+		return stdout.String(), fmt.Errorf("%s failed: %s", name, msg)
 	}
 	return stdout.String(), nil
 }
@@ -127,27 +140,27 @@ func (m *Manager) run(ctx context.Context, scope Scope, rest ...string) (string,
 }
 
 func (m *Manager) Start(ctx context.Context, scope Scope, unit string) error {
-	_, err := m.run(ctx, scope, "start", unit)
+	_, err := m.run(ctx, scope, "start", "--", unit)
 	return err
 }
 
 func (m *Manager) Stop(ctx context.Context, scope Scope, unit string) error {
-	_, err := m.run(ctx, scope, "stop", unit)
+	_, err := m.run(ctx, scope, "stop", "--", unit)
 	return err
 }
 
 func (m *Manager) Restart(ctx context.Context, scope Scope, unit string) error {
-	_, err := m.run(ctx, scope, "restart", unit)
+	_, err := m.run(ctx, scope, "restart", "--", unit)
 	return err
 }
 
 func (m *Manager) Enable(ctx context.Context, scope Scope, unit string) error {
-	_, err := m.run(ctx, scope, "enable", unit)
+	_, err := m.run(ctx, scope, "enable", "--", unit)
 	return err
 }
 
 func (m *Manager) Disable(ctx context.Context, scope Scope, unit string) error {
-	_, err := m.run(ctx, scope, "disable", unit)
+	_, err := m.run(ctx, scope, "disable", "--", unit)
 	return err
 }
 
@@ -163,7 +176,7 @@ func (m *Manager) Status(ctx context.Context, scope Scope, units []string) ([]Un
 	if len(units) == 0 {
 		return nil, nil
 	}
-	args := append([]string{"show", "--property=LoadState,ActiveState,SubState,UnitFileState,Result,ExecMainStatus,NRestarts"}, units...)
+	args := append([]string{"show", "--property=LoadState,ActiveState,SubState,UnitFileState,Result,ExecMainStatus,NRestarts", "--"}, units...)
 	out, err := m.run(ctx, scope, args...)
 	if err != nil {
 		return nil, err
