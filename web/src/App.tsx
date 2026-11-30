@@ -6,8 +6,8 @@ import {
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
 import { bracketMatching, defaultHighlightStyle, foldGutter, indentOnInput, syntaxHighlighting } from "@codemirror/language";
 import { searchKeymap } from "@codemirror/search";
-import { Compartment, EditorState, Extension, RangeSetBuilder, StateEffect, StateField } from "@codemirror/state";
-import { Decoration, DecorationSet, drawSelection, EditorView, highlightActiveLine, highlightActiveLineGutter, highlightSpecialChars, keymap, lineNumbers, ViewPlugin, ViewUpdate } from "@codemirror/view";
+import { EditorState, Extension, RangeSetBuilder, StateEffect, StateField } from "@codemirror/state";
+import { Decoration, DecorationSet, drawSelection, EditorView, highlightActiveLine, highlightActiveLineGutter, highlightSpecialChars, keymap, lineNumbers } from "@codemirror/view";
 import {
   Activity,
   AlertTriangle,
@@ -57,6 +57,26 @@ import {
 } from "lucide-react";
 import React, { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, Navigate, Route, Routes, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
+import {
+  ApiContext,
+  gpuOnNode,
+  nodeColor,
+  NodeColorContext,
+  NodeSelContext,
+  onNode,
+  request,
+  ResourcesContext,
+  UnitsContext,
+  useApi,
+  useApiContext,
+  useDirtyGuard,
+  useNodeColor,
+  useNodeSel,
+  useResources,
+  useResourcesPoller,
+  useUnits,
+  useUnitsPoller,
+} from "./api";
 import { defaultAuth, IMPORT_MODES, TEMPLATES } from "./constants";
 import { checkQuadletSyntax, unitFileLanguage } from "./quadlet-syntax";
 import { openChannel } from "./ws";
@@ -64,9 +84,11 @@ import {
   AuthState,
   AuditEvent,
   diskPct,
+  escapeCsvCell,
   fmtBytes,
   fmtRate,
   GPUDevice,
+  HEX_COLOR_RE,
   HostInfo,
   insertIntoSection,
   LicenseStatus,
@@ -76,72 +98,95 @@ import {
   PolicyFinding,
   Resource,
   lineDiff,
+  sanitizeHexColor,
   stateClass,
   stateLabel,
   Unit,
   UnitState,
   UpdateInfo,
-  ValidationIssue,
   ValidationResult,
 } from "./lib";
 
 type Toast = { id: number; message: string; error?: boolean };
 type ThemeMode = "dark" | "light" | "auto";
 
-type ApiContext = {
-  auth: AuthState;
-  setAuth: React.Dispatch<React.SetStateAction<AuthState>>;
-  toast: (message: string, error?: boolean) => void;
+type ErrorBoundaryState = {
+  renderError: string;
+  globalError: string;
 };
 
-const ApiContext = React.createContext<ApiContext | null>(null);
+class AppErrorBoundary extends React.Component<{ children: React.ReactNode }, ErrorBoundaryState> {
+  state: ErrorBoundaryState = { renderError: "", globalError: "" };
 
-function useApiContext() {
-  const ctx = React.useContext(ApiContext);
-  if (!ctx) throw new Error("missing api context");
-  return ctx;
-}
-
-async function request<T>(path: string, opts: RequestInit = {}, setAuth?: React.Dispatch<React.SetStateAction<AuthState>>): Promise<{ status: number; body: T }> {
-  const headers = opts.body instanceof FormData ? opts.headers : { "Content-Type": "application/json", ...(opts.headers || {}) };
-  const res = await fetch(path, { ...opts, headers });
-  if (res.status === 401 && path !== "/api/login") {
-    setAuth?.((a) => ({ ...a, authenticated: false }));
-    throw new Error("authentication required");
+  static getDerivedStateFromError(error: Error): Partial<ErrorBoundaryState> {
+    return { renderError: error?.message || String(error) || "Unexpected UI error" };
   }
-  const body = (await res.json().catch(() => ({}))) as T & { error?: string };
-  if (!res.ok && res.status !== 422) throw new Error(body.error || `${res.status} ${res.statusText}`);
-  return { status: res.status, body };
-}
 
-function useApi() {
-  const { setAuth } = useApiContext();
-  return useCallback(<T,>(path: string, opts?: RequestInit) => request<T>(path, opts, setAuth), [setAuth]);
-}
+  componentDidCatch(error: Error, info: React.ErrorInfo) {
+    console.error("Rookery UI error:", error, info.componentStack);
+  }
 
-function AppErrorBoundary({ children }: { children: React.ReactNode }) {
-  const [message, setMessage] = useState("");
-  useEffect(() => {
-    const onError = (ev: ErrorEvent) => setMessage(ev.message);
-    const onRejection = (ev: PromiseRejectionEvent) => setMessage(String(ev.reason?.message || ev.reason));
-    window.addEventListener("error", onError);
-    window.addEventListener("unhandledrejection", onRejection);
-    return () => {
-      window.removeEventListener("error", onError);
-      window.removeEventListener("unhandledrejection", onRejection);
-    };
-  }, []);
-  return (
-    <>
-      {message && <div className="toast toast-error">UI error: {message}</div>}
-      {children}
-    </>
-  );
+  private onError = (ev: ErrorEvent) => {
+    this.setState({ globalError: ev.message || "Unexpected runtime error" });
+  };
+
+  private onRejection = (ev: PromiseRejectionEvent) => {
+    const reason = ev.reason as { message?: string } | undefined;
+    this.setState({ globalError: String(reason?.message || ev.reason || "Unhandled promise rejection") });
+  };
+
+  componentDidMount() {
+    window.addEventListener("error", this.onError);
+    window.addEventListener("unhandledrejection", this.onRejection);
+  }
+
+  componentWillUnmount() {
+    window.removeEventListener("error", this.onError);
+    window.removeEventListener("unhandledrejection", this.onRejection);
+  }
+
+  render() {
+    const { renderError, globalError } = this.state;
+    if (renderError) {
+      return (
+        <main className="auth-page">
+          <section className="auth-card" role="alert">
+            <div className="brand large"><BrandMark /><span>Something went wrong</span></div>
+            <p className="banner banner-error">{renderError}</p>
+            <div className="action-row" style={{ justifyContent: "center", marginTop: 14 }}>
+              <button type="button" className="btn" onClick={() => this.setState({ renderError: "", globalError: "" })}>
+                <RotateCcw size={15} /> Try again
+              </button>
+              <button type="button" className="btn btn-accent" onClick={() => window.location.reload()}>
+                <RefreshCw size={15} /> Reload page
+              </button>
+            </div>
+          </section>
+        </main>
+      );
+    }
+    return (
+      <>
+        {globalError && (
+          <div className="toast-stack" role="alert">
+            <div className="toast toast-error toast-dismissible">
+              <span>UI error: {globalError}</span>
+              <button type="button" className="btn btn-sm icon-only btn-ghost" aria-label="Dismiss error" onClick={() => this.setState({ globalError: "" })}>
+                <X size={14} />
+              </button>
+            </div>
+          </div>
+        )}
+        {this.props.children}
+      </>
+    );
+  }
 }
 
 export function App() {
   const [auth, setAuth] = useState<AuthState>(defaultAuth);
   const [loaded, setLoaded] = useState(false);
+  const [authError, setAuthError] = useState("");
   const [host, setHost] = useState<HostInfo | null>(null);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [theme, setTheme] = useState<ThemeMode>(() => {
@@ -155,9 +200,21 @@ export function App() {
     window.setTimeout(() => setToasts((rows) => rows.filter((t) => t.id !== id)), 5000);
   }, []);
 
+  // Strip ?share=<token> from the address bar/history once the backend has set the share cookie.
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    if (url.searchParams.has("share")) {
+      url.searchParams.delete("share");
+      const query = url.searchParams.toString();
+      const clean = `${url.pathname}${query ? `?${query}` : ""}${url.hash}`;
+      window.history.replaceState(null, "", clean);
+    }
+  }, []);
+
   const loadAuth = useCallback(async () => {
     try {
       const { body } = await request<Partial<AuthState> & { oidc?: AuthState["oidc"] }>("/api/auth", {}, setAuth);
+      setAuthError("");
       setAuth({
         required: !!body.required,
         authenticated: !!body.authenticated,
@@ -170,8 +227,9 @@ export function App() {
         oidc: body.oidc || null,
         passwordLogin: body.passwordLogin !== false,
       });
-    } catch {
+    } catch (e) {
       setAuth(defaultAuth);
+      setAuthError((e as Error).message || "Unable to reach Rookery server");
     } finally {
       setLoaded(true);
     }
@@ -187,21 +245,25 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    loadAuth();
+    void loadAuth();
   }, [loadAuth]);
 
   useEffect(() => {
-    if (!loaded || (auth.required && !auth.authenticated)) return;
-    loadHost();
+    if (!loaded || authError || (auth.required && !auth.authenticated)) return;
+    void loadHost();
     const id = window.setInterval(loadHost, 10000);
     return () => window.clearInterval(id);
-  }, [auth.authenticated, auth.required, loadHost, loaded]);
+  }, [auth.authenticated, auth.required, authError, loadHost, loaded]);
 
   useEffect(() => {
-    if (!loaded || (auth.required && !auth.authenticated)) return;
-    const ch = openChannel();
+    if (!loaded || authError || (auth.required && !auth.authenticated)) return;
+    const ch = openChannel({
+      onAuthFailure: () => {
+        void loadAuth();
+      },
+    });
     return () => ch.close();
-  }, [loaded, auth.required, auth.authenticated]);
+  }, [loaded, authError, auth.required, auth.authenticated, loadAuth]);
 
   useEffect(() => {
     localStorage.setItem("rookery-theme", theme);
@@ -223,6 +285,20 @@ export function App() {
   }, []);
 
   if (!loaded) return <Splash />;
+  if (authError) {
+    return (
+      <main className="auth-page">
+        <section className="auth-card" role="alert">
+          <div className="brand large"><BrandMark /><span>Rookery</span></div>
+          <p className="muted">Unable to verify session with the Rookery server.</p>
+          <p className="banner banner-error">{authError}</p>
+          <button type="button" className="btn btn-accent full" onClick={() => void loadAuth()}>
+            <RefreshCw size={15} /> Retry
+          </button>
+        </section>
+      </main>
+    );
+  }
   if (auth.setupNeeded && !sessionStorage.getItem("rookery-setup-skip")) {
     return (
       <ApiContext.Provider value={{ auth, setAuth, toast }}>
@@ -303,17 +379,34 @@ function Shell({ host, reloadAuth, theme, setTheme, children }: { host: HostInfo
   // The Manage page currently open, if any — drives the context-aware "+ Add"
   // button in the header (Add container on /containers, Add network on /networks…).
   const currentView = RESOURCE_VIEWS.find((v) => isActive(location.pathname, v.path));
-  // Per-type counts for the sidebar so a newcomer sees the system's shape at a
-  // glance (and a "0" invites the first create). ponytail: reuses the units
-  // poll; lift to a shared context only if the double-fetch shows up as load.
-  const { units: navUnits } = useUnits(true);
-  const { resources: navResources } = useResources(true);
+  // Shared units/resources polling lifted to Shell so sidebar counts and active
+  // views (Dashboard, UnitsPage, ResourceList, ImagesView) reuse one poller.
+  const unitsState = useUnitsPoller(true);
+  const resourcesState = useResourcesPoller(true);
+  const navUnits = unitsState.units;
+  const navResources = resourcesState.resources;
   const [nodes, setNodes] = useState<ManagedNode[]>([]);
   const [license, setLicense] = useState<LicenseStatus | null>(null);
   const [nodeColors, setNodeColors] = useState<Record<string, string>>({});
   const [nodeSel, setNodeSel] = useState(() => localStorage.getItem("rookery-node") || "");
   useEffect(() => { localStorage.setItem("rookery-node", nodeSel); }, [nodeSel]);
-  useEffect(() => { api<{ nodes?: ManagedNode[]; license?: LicenseStatus }>("/api/nodes").then(({ body }) => { const ns = body.nodes || []; setNodes(ns); setLicense(body.license || null); setNodeColors(Object.fromEntries(ns.filter((n) => n.color).map((n) => [n.id, n.color!]))); setNodeSel((prev) => prev && !ns.some((n) => n.id === prev) ? "" : prev); }).catch(() => undefined); }, [api]);
+  useEffect(() => {
+    api<{ nodes?: ManagedNode[]; license?: LicenseStatus }>("/api/nodes")
+      .then(({ body }) => {
+        const ns = body.nodes || [];
+        setNodes(ns);
+        setLicense(body.license || null);
+        setNodeColors(
+          Object.fromEntries(
+            ns
+              .filter((n) => !!n.color && HEX_COLOR_RE.test(n.color))
+              .map((n) => [n.id, n.color!]),
+          ),
+        );
+        setNodeSel((prev) => (prev && !ns.some((n) => n.id === prev) ? "" : prev));
+      })
+      .catch(() => undefined);
+  }, [api]);
   const atNodeLimit = !!license && !license.enterpriseAvailable && license.nodesRemaining <= 0;
   const navCounts = useMemo(() => {
     const c: Record<string, number> = {};
@@ -352,6 +445,8 @@ function Shell({ host, reloadAuth, theme, setTheme, children }: { host: HostInfo
   }
 
   return (
+    <UnitsContext.Provider value={unitsState}>
+    <ResourcesContext.Provider value={resourcesState}>
     <NodeColorContext.Provider value={nodeColors}>
     <NodeSelContext.Provider value={{ sel: nodeSel, setSel: setNodeSel, nodes }}>
     <div className={`app-shell ${sidebarCollapsed ? "sidebar-collapsed" : ""}`}>
@@ -417,6 +512,8 @@ function Shell({ host, reloadAuth, theme, setTheme, children }: { host: HostInfo
     </div>
     </NodeSelContext.Provider>
     </NodeColorContext.Provider>
+    </ResourcesContext.Provider>
+    </UnitsContext.Provider>
   );
 }
 
@@ -661,87 +758,6 @@ function OnboardingView({ reloadAuth }: { reloadAuth: () => Promise<void> }) {
   );
 }
 
-function useUnits(poll = false) {
-  const api = useApi();
-  const [units, setUnits] = useState<Unit[]>([]);
-  const [scopeErrors, setScopeErrors] = useState<Record<string, string>>({});
-  const [error, setError] = useState("");
-  const [loading, setLoading] = useState(true);
-  const load = useCallback(async () => {
-    try {
-      const { body } = await api<{ units?: Unit[]; scopeErrors?: Record<string, string> }>("/api/units");
-      setUnits(body.units || []);
-      setScopeErrors(body.scopeErrors || {});
-      setError("");
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setLoading(false);
-    }
-  }, [api]);
-  useEffect(() => {
-    load();
-    if (!poll) return;
-    const id = window.setInterval(() => {
-      if (!document.hidden) load();
-    }, 5000);
-    return () => window.clearInterval(id);
-  }, [load, poll]);
-  return { units, scopeErrors, error, loading, reload: load };
-}
-
-function useResources(poll = false) {
-  const api = useApi();
-  const [resources, setResources] = useState<Resource[]>([]);
-  const [scopeErrors, setScopeErrors] = useState<Record<string, string>>({});
-  const [error, setError] = useState("");
-  const [loading, setLoading] = useState(true);
-  const load = useCallback(async () => {
-    try {
-      const { body } = await api<{ resources?: Resource[]; scopeErrors?: Record<string, string> }>("/api/resources");
-      setResources(body.resources || []);
-      setScopeErrors(body.scopeErrors || {});
-      setError("");
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setLoading(false);
-    }
-  }, [api]);
-  useEffect(() => {
-    load();
-    if (!poll) return;
-    const id = window.setInterval(() => { if (!document.hidden) load(); }, 8000);
-    return () => window.clearInterval(id);
-  }, [load, poll]);
-  return { resources, scopeErrors, error, loading, reload: load };
-}
-
-function useDirtyGuard(dirty: boolean, message = "Discard unsaved changes?") {
-  useEffect(() => {
-    if (!dirty) return;
-    const beforeUnload = (ev: BeforeUnloadEvent) => {
-      ev.preventDefault();
-      ev.returnValue = message;
-    };
-    const click = (ev: MouseEvent) => {
-      const target = ev.target as Element | null;
-      const link = target?.closest?.("a[href]") as HTMLAnchorElement | null;
-      if (!link || link.target || link.download || ev.defaultPrevented) return;
-      if (link.origin === window.location.origin && !window.confirm(message)) {
-        ev.preventDefault();
-        ev.stopPropagation();
-      }
-    };
-    window.addEventListener("beforeunload", beforeUnload);
-    document.addEventListener("click", click, true);
-    return () => {
-      window.removeEventListener("beforeunload", beforeUnload);
-      document.removeEventListener("click", click, true);
-    };
-  }, [dirty, message]);
-}
-
 const QUADLET_KEYS: Record<string, string[]> = {
   Container: ["AddCapability", "AddDevice", "ContainerName", "DropCapability", "Environment", "Exec", "HealthCmd", "HealthInterval", "HealthRetries", "HealthStartPeriod", "HealthTimeout", "Image", "Label", "Network", "NoHealthcheck", "Pod", "PublishPort", "Secret", "SecurityLabelDisable", "User", "Volume", "WorkingDir"],
   Pod: ["GlobalArgs", "Network", "PodName", "PublishPort", "UserNS"],
@@ -803,6 +819,10 @@ function CodeEditor({ value, onChange, readOnly, small, short, onSave, highlight
   const view = useRef<EditorView | null>(null);
   const onChangeRef = useRef(onChange);
   const onSaveRef = useRef(onSave);
+  const latestValueRef = useRef(value);
+  const latestHighlightsRef = useRef(highlightLines);
+  latestValueRef.current = value;
+  latestHighlightsRef.current = highlightLines;
   useEffect(() => { onChangeRef.current = onChange; onSaveRef.current = onSave; }, [onChange, onSave]);
   useEffect(() => {
     if (!host.current) return;
@@ -834,8 +854,8 @@ function CodeEditor({ value, onChange, readOnly, small, short, onSave, highlight
       EditorView.editable.of(!readOnly),
       EditorState.readOnly.of(!!readOnly),
     ];
-    view.current = new EditorView({ parent: host.current, state: EditorState.create({ doc: value, extensions }) });
-    if (highlightLines?.length) view.current.dispatch({ effects: setHighlights.of(highlightLines) });
+    view.current = new EditorView({ parent: host.current, state: EditorState.create({ doc: latestValueRef.current, extensions }) });
+    if (latestHighlightsRef.current?.length) view.current.dispatch({ effects: setHighlights.of(latestHighlightsRef.current) });
     return () => {
       view.current?.destroy();
       view.current = null;
@@ -863,7 +883,7 @@ function CodeEditor({ value, onChange, readOnly, small, short, onSave, highlight
 }
 
 function Dashboard({ host }: { host: HostInfo | null }) {
-  const { units: allUnits, scopeErrors, error, loading, reload } = useUnits(true);
+  const { units: allUnits, scopeErrors, error, loading, reload } = useUnits();
   const [allGpus, setAllGpus] = useState<GPUDevice[]>([]);
   const { sel, nodes } = useNodeSel();
   const selNode = nodes.find((n) => n.id === sel);
@@ -951,7 +971,7 @@ function summarizeUnits(units: Unit[]) {
 }
 
 function UnitsPage({ view }: { view: ResourceView }) {
-  const { units, scopeErrors, error, loading, reload } = useUnits(true);
+  const { units, scopeErrors, error, loading, reload } = useUnits();
   const { auth, toast } = useApiContext();
   const api = useApi();
   const [params, setParams] = useSearchParams();
@@ -1086,7 +1106,7 @@ function UnitsPage({ view }: { view: ResourceView }) {
 // pages reflect what podman actually has, not just the rare .network/.volume
 // units. Networks/volumes have no run state, so there's no status filter.
 function ResourceList({ view }: { view: ResourceView }) {
-  const { resources, scopeErrors, error, loading, reload } = useResources(true);
+  const { resources, scopeErrors, error, loading, reload } = useResources();
   const { auth } = useApiContext();
   const { sel } = useNodeSel();
   const [q, setQ] = useState("");
@@ -1141,7 +1161,19 @@ function ResourceRow({ res, onChanged, updateAvailable }: { res: Resource; onCha
   }
   return (
     <div className="unit-row resource-row">
-      <div className="resource-click" onClick={() => setDetailOpen(true)}>
+      <div
+        className="resource-click"
+        role="button"
+        tabIndex={0}
+        onClick={() => setDetailOpen(true)}
+        onKeyDown={(e) => {
+          if (e.target !== e.currentTarget) return;
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            setDetailOpen(true);
+          }
+        }}
+      >
         <span className={`state-icon ${res.used ? "running" : "stopped"}`} title={res.used ? `${res.kind} — in use` : `${res.kind} — unused`}><KindIcon kind={res.kind} size={17} /></span>
         <span className="unit-main">
           <span className="unit-title">{res.name}</span>
@@ -1215,52 +1247,6 @@ function displayName(name: string) {
   return name.replace(QUADLET_EXT, "");
 }
 
-// A stable color per node id (hashed to a hue) so the same node reads the same
-// color everywhere — the Fleet swatch and each unit row's node chip.
-function hslToHex(h: number, s: number, l: number) {
-  s /= 100; l /= 100;
-  const a = s * Math.min(l, 1 - l);
-  const f = (n: number) => { const k = (n + h / 30) % 12; return l - a * Math.max(-1, Math.min(k - 3, Math.min(9 - k, 1))); };
-  const hex = (x: number) => Math.round(255 * x).toString(16).padStart(2, "0");
-  return `#${hex(f(0))}${hex(f(8))}${hex(f(4))}`;
-}
-// Hex (for <input type=color> compatibility) so a custom override and the auto
-// color share the same format.
-function nodeColor(id: string) {
-  let h = 0;
-  for (let i = 0; i < id.length; i++) h = (h * 31 + id.charCodeAt(i)) >>> 0;
-  return hslToHex(h % 360, 62, 58);
-}
-
-// Custom per-node colors (from the Fleet edit dialog) override the auto hash.
-// Shell provides the map so every unit/resource row's node chip matches the
-// Fleet swatch. Falls back to the hash for nodes without an override.
-const NodeColorContext = React.createContext<Record<string, string>>({});
-function useNodeColor() {
-  const overrides = React.useContext(NodeColorContext);
-  return useCallback((id: string) => overrides[id] || nodeColor(id), [overrides]);
-}
-
-// Global node selection ("" = all nodes), set from the topbar picker or a
-// Fleet row's manage button. Every list view and node-scoped action filters
-// by it; Shell provides it alongside the color map.
-const NodeSelContext = React.createContext<{ sel: string; setSel: (id: string) => void; nodes: ManagedNode[] }>({ sel: "", setSel: () => undefined, nodes: [] });
-function useNodeSel() {
-  return React.useContext(NodeSelContext);
-}
-// onNode: does a row tagged with rowNode belong to the selected node?
-// Untagged rows are local.
-function onNode(sel: string, rowNode?: string) {
-  return !sel || (rowNode || "local") === sel;
-}
-// gpuOnNode: local GPUs carry no host tag; remote/agent GPUs are tagged with
-// their node id (or hostname). No node = show everything.
-function gpuOnNode(d: GPUDevice, node?: ManagedNode) {
-  if (!node) return true;
-  const hn = node.metrics?.hostname;
-  return node.local ? (!d.host || d.host === "local" || d.host === hn) : (!!d.host && (d.host === node.id || d.host === hn));
-}
-
 // RowChip is a compact icon button with a hover/focus popover — used for
 // per-row metadata (privilege, pod, usage, gpu) so a dense row stays scannable
 // but details are one hover/tap away. Click is swallowed so it never triggers
@@ -1304,14 +1290,17 @@ function UnitRow({ unit, onChanged, compact = false }: { unit: Unit; onChanged: 
     }
   }
 
+  const unitPath = `/unit/${encodeURIComponent(unit.scope)}/${encodeURIComponent(unit.name)}`;
   return (
-    <Link to={`/unit/${encodeURIComponent(unit.scope)}/${encodeURIComponent(unit.name)}`} className={`unit-row ${cls} ${compact ? "is-compact" : ""}`}>
-      {/* one glyph carries both kind and state: the type icon, colored by state */}
-      <span className={`state-icon ${cls}`} title={`${unit.kind} · ${cls}`} aria-label={`${unit.kind} ${cls}`}><KindIcon kind={unit.kind} size={17} /></span>
-      <span className="unit-main">
-        <span className="unit-title">{displayName(unit.name)}</span>
-        {!compact && <span className="unit-sub">{unit.description || unit.image || unit.path || ""}</span>}
-      </span>
+    <div className={`unit-row ${cls} ${compact ? "is-compact" : ""}`}>
+      <Link to={unitPath} className="unit-row-link">
+        {/* one glyph carries both kind and state: the type icon, colored by state */}
+        <span className={`state-icon ${cls}`} title={`${unit.kind} · ${cls}`} aria-label={`${unit.kind} ${cls}`}><KindIcon kind={unit.kind} size={17} /></span>
+        <span className="unit-main">
+          <span className="unit-title">{displayName(unit.name)}</span>
+          {!compact && <span className="unit-sub">{unit.description || unit.image || unit.path || ""}</span>}
+        </span>
+      </Link>
       {/* badges are right-aligned, so DOM is reversed to read right-to-left:
           node, privilege, pod, cpu, gpu, health, restarts */}
       <span className="badges">
@@ -1327,12 +1316,12 @@ function UnitRow({ unit, onChanged, compact = false }: { unit: Unit; onChanged: 
       </span>
       {!auth.readOnly && (
         <span className="row-actions">
-          {canStart && <button className="btn icon-only" disabled={!!acting} title="Start" onClick={(e) => action("start", e)}>{acting === "start" ? <RefreshCw className="spin" size={16} /> : <Play size={16} />}</button>}
-          {(cls === "running" || cls === "pending") && <button className="btn icon-only" disabled={!!acting} title="Stop" onClick={(e) => action("stop", e)}>{acting === "stop" ? <RefreshCw className="spin" size={16} /> : <CircleStop size={16} />}</button>}
-          <button className="btn icon-only" disabled={!!acting} title="Restart" onClick={(e) => action("restart", e)}>{acting === "restart" ? <RefreshCw className="spin" size={16} /> : <RefreshCw size={16} />}</button>
+          {canStart && <button type="button" className="btn icon-only" disabled={!!acting} title="Start" onClick={(e) => action("start", e)}>{acting === "start" ? <RefreshCw className="spin" size={16} /> : <Play size={16} />}</button>}
+          {(cls === "running" || cls === "pending") && <button type="button" className="btn icon-only" disabled={!!acting} title="Stop" onClick={(e) => action("stop", e)}>{acting === "stop" ? <RefreshCw className="spin" size={16} /> : <CircleStop size={16} />}</button>}
+          <button type="button" className="btn icon-only" disabled={!!acting} title="Restart" onClick={(e) => action("restart", e)}>{acting === "restart" ? <RefreshCw className="spin" size={16} /> : <RefreshCw size={16} />}</button>
         </span>
       )}
-    </Link>
+    </div>
   );
 }
 
@@ -1598,11 +1587,11 @@ function EditorTab({ unit, content, setContent, savedContent, validation, change
   const saveDisabled = !changed || hasSyntaxErrors;
   const saveTitle = hasSyntaxErrors ? `Fix syntax errors before saving: ${syntaxIssues[0].message}` : !changed ? "No changes to save" : "";
   useDirtyGuard(changed);
-  async function openReview() {
+  const openReview = useCallback(async () => {
     const changedOnDisk = await onPrepareReview();
     setDiskChanged(changedOnDisk);
     setReview(true);
-  }
+  }, [onPrepareReview]);
   async function resolveConflict() {
     const changedOnDisk = await onResolveConflict();
     setDiskChanged(changedOnDisk);
@@ -1617,7 +1606,7 @@ function EditorTab({ unit, content, setContent, savedContent, validation, change
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [changed, readOnly, hasSyntaxErrors]);
+  }, [changed, readOnly, hasSyntaxErrors, openReview]);
   const gpuSnippets: Record<string, string[]> = {
     nvidia: ["AddDevice=nvidia.com/gpu=all"],
     vaapi: ["AddDevice=/dev/dri"],
@@ -1709,13 +1698,15 @@ function DiffView({ before, after }: { before: string; after: string }) {
   return <pre className="output diff">{lineDiff(before, after).map(([op, line], i) => <span key={i} className={op === "+" ? "diff-add" : op === "-" ? "diff-del" : "diff-ctx"}>{op} {line}{"\n"}</span>)}</pre>;
 }
 
+type LogEntry = { ts: string; msg: string; raw?: string };
+
 function LogsTab({ scope, name, aggregateMembers = false }: { scope: string; name: string; aggregateMembers?: boolean }) {
   const [follow, setFollow] = useState(true);
   const [tail, setTail] = useState(200);
   const [since, setSince] = useState("");
   const [showTimestamps, setShowTimestamps] = useState(true);
   const [filter, setFilter] = useState("");
-  const [lines, setLines] = useState<string[]>([]);
+  const [entries, setEntries] = useState<LogEntry[]>([]);
   const [streamState, setStreamState] = useState("connecting");
   const ref = useRef<HTMLPreElement | null>(null);
 
@@ -1724,7 +1715,7 @@ function LogsTab({ scope, name, aggregateMembers = false }: { scope: string; nam
     let timer = 0;
     let backoff = 1000;
     let cancelled = false;
-    setLines([]);
+    setEntries([]);
     function connect() {
       if (cancelled) return;
       setStreamState("connecting");
@@ -1737,16 +1728,16 @@ function LogsTab({ scope, name, aggregateMembers = false }: { scope: string; nam
         backoff = 1000;
       };
       src.onmessage = (ev) => {
-        let line = ev.data;
+        let entry: LogEntry;
         try {
           const j = JSON.parse(ev.data);
           const ts = j.__REALTIME_TIMESTAMP ? new Date(Number(j.__REALTIME_TIMESTAMP) / 1000).toLocaleString() : "";
           const msg = typeof j.MESSAGE === "string" ? j.MESSAGE : JSON.stringify(j.MESSAGE);
-          line = showTimestamps && ts ? `${ts}  ${msg}` : msg;
+          entry = { ts, msg };
         } catch {
-          // Show raw line.
+          entry = { ts: "", msg: String(ev.data), raw: String(ev.data) };
         }
-        setLines((prev) => [...prev, line].slice(-5000));
+        setEntries((prev) => [...prev, entry].slice(-5000));
       };
       src.onerror = () => {
         src?.close();
@@ -1765,11 +1756,16 @@ function LogsTab({ scope, name, aggregateMembers = false }: { scope: string; nam
       src?.close();
       window.clearTimeout(timer);
     };
-  }, [aggregateMembers, follow, name, scope, showTimestamps, since, tail]);
+  }, [aggregateMembers, follow, name, scope, since, tail]);
+
+  const lines = useMemo(
+    () => entries.map((e) => (e.raw !== undefined ? e.raw : showTimestamps && e.ts ? `${e.ts}  ${e.msg}` : e.msg)),
+    [entries, showTimestamps],
+  );
 
   useEffect(() => {
     if (ref.current) ref.current.scrollTop = ref.current.scrollHeight;
-  }, [lines]);
+  }, [entries]);
 
   const needle = filter.trim().toLowerCase();
   const visible = useMemo(() => {
@@ -1826,7 +1822,7 @@ function HistoryTab({ scope, name, currentContent, reload }: { scope: string; na
 
   async function showDiff(hash: string) {
     try {
-      const { body } = await api<{ content: string }>(`/api/units/${encodeURIComponent(scope)}/${encodeURIComponent(name)}/history/${hash}`);
+      const { body } = await api<{ content: string }>(`/api/units/${encodeURIComponent(scope)}/${encodeURIComponent(name)}/history/${encodeURIComponent(hash)}`);
       setDiff(<DiffView before={currentContent} after={body.content} />);
     } catch (e) {
       toast((e as Error).message, true);
@@ -1978,9 +1974,10 @@ function NodeRow({ node, editable, onChanged }: { node: ManagedNode; editable?: 
   const navigate = useNavigate();
   const [labelsOpen, setLabelsOpen] = useState(false);
   const [detailOpen, setDetailOpen] = useState(false);
+  const safeNodeColor = sanitizeHexColor(node.color, nodeColor(node.id));
   const [labelDraft, setLabelDraft] = useState(node.labels?.join(", ") || "");
   const [nameDraft, setNameDraft] = useState(node.displayName || "");
-  const [colorDraft, setColorDraft] = useState(node.color || nodeColor(node.id));
+  const [colorDraft, setColorDraft] = useState(safeNodeColor);
   const scopeText = node.scopes.map((s) => s.system ? `${s.label} (rootful)` : `${s.label} (${s.user || "user"} rootless)`).join(", ");
   const rootful = node.rootful || { units: 0, running: 0, failed: 0, unknown: 0 };
   const rootless = node.rootless || { units: 0, running: 0, failed: 0, unknown: 0 };
@@ -2008,9 +2005,21 @@ function NodeRow({ node, editable, onChanged }: { node: ManagedNode; editable?: 
   }
   return (
     <div className="history-row node-row">
-      <div className="node-click" onClick={() => setDetailOpen(true)}>
+      <div
+        className="node-click"
+        role="button"
+        tabIndex={0}
+        onClick={() => setDetailOpen(true)}
+        onKeyDown={(e) => {
+          if (e.target !== e.currentTarget) return;
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            setDetailOpen(true);
+          }
+        }}
+      >
         <div className="node-id-block">
-          <div><span className="node-swatch" style={{ background: node.color || nodeColor(node.id) }} /><strong>{node.displayName || (node.local ? "local" : node.id)}</strong>{node.metrics?.hostname && node.metrics.hostname !== node.id && <span className="muted"> · {node.metrics.hostname}</span>}</div>
+          <div><span className="node-swatch" style={{ background: safeNodeColor }} /><strong>{node.displayName || (node.local ? "local" : node.id)}</strong>{node.metrics?.hostname && node.metrics.hostname !== node.id && <span className="muted"> · {node.metrics.hostname}</span>}</div>
           <div className="muted node-meta">{[node.metrics?.kernel, node.metrics?.cores != null ? `${node.metrics.cores} cores` : null, node.metrics?.memTotalKb ? `${fmtBytes(node.metrics.memTotalKb * 1024)} RAM` : null].filter(Boolean).join(" · ") || scopeText || "no scopes"}</div>
           {!!node.labels?.length && <div>{node.labels.map((label) => <span className="badge badge-user" key={label}>{label}</span>)}</div>}
           {node.errors?.length ? <div className="warn-text">{node.errors.join("; ")}</div> : null}
@@ -2023,7 +2032,7 @@ function NodeRow({ node, editable, onChanged }: { node: ManagedNode; editable?: 
         </span>
       </div>
       <button className="btn btn-sm" onClick={(e) => { e.stopPropagation(); setSel(node.id); navigate("/"); }}><Gauge size={14} /> manage</button>
-      {editable && <button className="btn btn-sm" onClick={(e) => { e.stopPropagation(); setLabelDraft(node.labels?.join(", ") || ""); setNameDraft(node.displayName || ""); setColorDraft(node.color || nodeColor(node.id)); setLabelsOpen(true); }}><SquarePen size={14} /> edit</button>}
+      {editable && <button className="btn btn-sm" onClick={(e) => { e.stopPropagation(); setLabelDraft(node.labels?.join(", ") || ""); setNameDraft(node.displayName || ""); setColorDraft(safeNodeColor); setLabelsOpen(true); }}><SquarePen size={14} /> edit</button>}
       {editable && !node.local && !!node.address && <button className="btn btn-sm btn-danger" onClick={(e) => { e.stopPropagation(); removeNode(); }}><Trash2 size={14} /> remove</button>}
       {labelsOpen && <Overlay title={`Edit ${node.local ? "local" : node.id}`} onClose={() => setLabelsOpen(false)}>
         <div className="stack-form">
@@ -2560,7 +2569,7 @@ function ImagesView({ view }: { view: ResourceView }) {
   const api = useApi();
   const { toast } = useApiContext();
   const { sel } = useNodeSel();
-  const { resources, reload: reloadResources } = useResources(true);
+  const { resources, reload: reloadResources } = useResources();
   const storeImages = resources.filter((r) => r.kind === "image" && onNode(sel, r.node)).sort((a, b) => a.name.localeCompare(b.name));
   const [params, setParams] = useSearchParams();
   const [allUpdates, setUpdates] = useState<UpdateInfo[]>([]);
@@ -2582,12 +2591,12 @@ function ImagesView({ view }: { view: ResourceView }) {
     setParams(next, { replace: true });
   }, [q, setParams]);
 
-  async function refreshStaleImages() {
+  const refreshStaleImages = useCallback(async () => {
     const staleResp = await api<{ count: number; bytes: number }>("/api/images/stale").catch(() => null);
     setStale(staleResp?.body || null);
-  }
+  }, [api]);
 
-  async function check(showOverlay = true) {
+  const check = useCallback(async (showOverlay = true) => {
     try {
       if (showOverlay) setOperation({ title: "Checking image updates", lines: ["Scanning managed container units", "Comparing registry digests with host image stores"] });
       const { body } = await api<{ updates?: UpdateInfo[]; skippedScopes?: string[] }>("/api/updates");
@@ -2604,7 +2613,7 @@ function ImagesView({ view }: { view: ResourceView }) {
     } finally {
       if (showOverlay) setOperation(null);
     }
-  }
+  }, [api, refreshStaleImages, toast]);
 
   async function prune() {
     try {
@@ -2661,7 +2670,7 @@ function ImagesView({ view }: { view: ResourceView }) {
     }
   }
 
-  useEffect(() => { check(false); }, []);
+  useEffect(() => { void check(false); }, [check]);
 
   return (
     <Page title={view.label} subtitle="Image units, updates, and cleanup">
@@ -2820,8 +2829,8 @@ function SecretsView() {
         {filteredSecrets.length ? filteredSecrets.map((s) => <div className="history-row" key={s.name}><code>{s.name}</code><span className="badge">{s.driver || "file"}</span><span className="grow muted">{(usedBy[s.name] || []).join(", ") || "not referenced by any unit"}</span><button className="btn btn-sm btn-danger" onClick={() => del(s.name)}><Trash2 size={14} /> delete</button></div>) : <p className="muted">{secrets.length ? "No matching secrets." : "No secrets yet."}</p>}
       </Panel>
       <Panel title="New secret" icon={Plus}>
-        <input className="input wide" placeholder="name, e.g. db-password" value={name} onChange={(e) => setName(e.target.value)} />
-        <textarea className="code-editor short" placeholder="secret value" value={data} onChange={(e) => setData(e.target.value)} />
+        <input className="input wide" autoComplete="off" placeholder="name, e.g. db-password" value={name} onChange={(e) => setName(e.target.value)} />
+        <textarea className="code-editor short" autoComplete="off" spellCheck={false} placeholder="secret value" value={data} onChange={(e) => setData(e.target.value)} />
         <button className="btn btn-accent" onClick={create}><Plus size={16} /> Create</button>
       </Panel>
     </Page>
@@ -2925,7 +2934,27 @@ function TokensSettings() {
   }
   return (
     <>
-      {created && <p className="banner"><b>New token:</b> <code>{created}</code></p>}
+      {created && (
+        <div className="banner token-banner" role="status">
+          <span><b>New token:</b> <code>{created}</code></span>
+          <span className="action-row">
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => {
+                navigator.clipboard.writeText(created)
+                  .then(() => toast("token copied"))
+                  .catch(() => toast("unable to copy token", true));
+              }}
+            >
+              <Check size={14} /> Copy
+            </button>
+            <button type="button" className="btn btn-sm btn-ghost" onClick={() => setCreated("")} aria-label="Dismiss token">
+              <X size={14} /> Dismiss
+            </button>
+          </span>
+        </div>
+      )}
       <Panel title="API tokens" icon={KeyRound}>
         {tokens.length ? tokens.map((t) => <div className="history-row" key={t.name}><code>{t.name}</code><span className="badge">{t.role}</span><span className="muted">last used {t.lastUsedAt || "never"}</span><span className="grow" /><button className="btn btn-sm btn-danger" onClick={() => revoke(t.name)}><Trash2 size={14} /> revoke</button></div>) : <p className="muted">No API tokens yet.</p>}
       </Panel>
@@ -2980,10 +3009,9 @@ function BackupSettings() {
 }
 
 function downloadAuditCSV(events: AuditEvent[]) {
-  const esc = (v: string) => `"${v.replace(/"/g, '""')}"`;
   const rows = ["time,actor,action,target,detail"];
   for (const ev of events) {
-    rows.push([ev.createdAt || "", ev.actor || "system", ev.action, ev.target || "", ev.detail ? JSON.stringify(ev.detail) : ""].map(esc).join(","));
+    rows.push([ev.createdAt || "", ev.actor || "system", ev.action, ev.target || "", ev.detail ? JSON.stringify(ev.detail) : ""].map(escapeCsvCell).join(","));
   }
   const url = URL.createObjectURL(new Blob([rows.join("\n") + "\n"], { type: "text/csv" }));
   const a = document.createElement("a");
@@ -3352,9 +3380,17 @@ function Overlay({ title, onClose, children }: { title: string; onClose?: () => 
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
   return (
-    <div className="overlay-backdrop" role="dialog" aria-modal="true" aria-label={title}>
+    <div
+      className="overlay-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label={title}
+      onClick={(e) => {
+        if (onClose && e.target === e.currentTarget) onClose();
+      }}
+    >
       <div className="overlay-panel">
-        <div className="overlay-head"><h2>{title}</h2>{onClose && <button className="btn icon-only" onClick={onClose} aria-label="Close"><X size={16} /></button>}</div>
+        <div className="overlay-head"><h2>{title}</h2>{onClose && <button type="button" className="btn icon-only" onClick={onClose} aria-label="Close"><X size={16} /></button>}</div>
         {children}
       </div>
     </div>

@@ -82,4 +82,15 @@ describe("quadlet structural checker", () => {
     const src2 = "[Container]\nExec=foo \\\nbar\n";
     expect(checkQuadletSyntax(src2)).toEqual([]);
   });
+  it("rejects empty keys like =value", () => {
+    const issues = checkQuadletSyntax("[Container]\n=value\n");
+    expect(issues.length).toBe(1);
+    expect(issues[0].line).toBe(2);
+    expect(issues[0].message).toMatch(/empty key/i);
+
+    const spacedIssues = checkQuadletSyntax("[Container]\n   =value\n");
+    expect(spacedIssues.length).toBe(1);
+    expect(spacedIssues[0].line).toBe(2);
+    expect(spacedIssues[0].message).toMatch(/empty key/i);
+  });
 });

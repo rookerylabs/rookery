@@ -5,33 +5,57 @@ export type WsEnvelope = {
 
 export type WsStatus = "connecting" | "open" | "closed" | "reconnecting";
 
+export type WsFailureInfo = {
+  code: number;
+  consecutiveFailures: number;
+};
+
 export type ChannelOptions = {
   url?: string;
   onMessage?: (env: WsEnvelope) => void;
   onStatus?: (status: WsStatus) => void;
+  onAuthFailure?: (info: WsFailureInfo) => void;
+  maxConsecutiveFailures?: number;
 };
+
+const MAX_BACKOFF_MS = 30000;
+const DEFAULT_MAX_CONSECUTIVE_FAILURES = 20;
 
 export function wsUrlFromLocation(): string {
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
   return `${proto}//${window.location.host}/api/ws`;
 }
 
+function isAuthCloseCode(code: number): boolean {
+  return code === 1008 || code === 4401 || code === 4403;
+}
+
 /**
- * Open a WS channel to /api/ws with auto-reconnect.
- * Backoff starts at ~1s, doubles, caps at 30s, resets after a hello.
+ * Open a WS channel to /api/ws with auto-reconnect and jittered backoff.
+ * Backoff starts at ~1s, doubles with +/-20% jitter, caps at 30s, resets after hello.
+ * Stops reconnecting on auth close codes or repeated immediate failures without hello.
  */
 export function openChannel(opts: ChannelOptions = {}): { close(): void } {
   const url = opts.url ?? wsUrlFromLocation();
+  const maxFailures = opts.maxConsecutiveFailures ?? DEFAULT_MAX_CONSECUTIVE_FAILURES;
   let closed = false;
   let backoffMs = 1000;
+  let consecutiveFailures = 0;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let ws: WebSocket | null = null;
+
+  function failChannel(code: number) {
+    closed = true;
+    opts.onStatus?.("closed");
+    opts.onAuthFailure?.({ code, consecutiveFailures });
+  }
 
   function scheduleReconnect() {
     if (closed) return;
     opts.onStatus?.("reconnecting");
-    const delay = backoffMs;
-    backoffMs = Math.min(backoffMs * 2, 30000);
+    const jitterFactor = 0.8 + Math.random() * 0.4;
+    const delay = Math.min(MAX_BACKOFF_MS, Math.max(100, Math.round(backoffMs * jitterFactor)));
+    backoffMs = Math.min(backoffMs * 2, MAX_BACKOFF_MS);
     timer = setTimeout(() => {
       timer = null;
       connect();
@@ -41,9 +65,15 @@ export function openChannel(opts: ChannelOptions = {}): { close(): void } {
   function connect() {
     if (closed) return;
     opts.onStatus?.("connecting");
+    let receivedHello = false;
     try {
       ws = new WebSocket(url);
     } catch {
+      consecutiveFailures += 1;
+      if (consecutiveFailures >= maxFailures) {
+        failChannel(1006);
+        return;
+      }
       scheduleReconnect();
       return;
     }
@@ -60,7 +90,9 @@ export function openChannel(opts: ChannelOptions = {}): { close(): void } {
         return;
       }
       if (env.type === "hello") {
-        // Successful handshake — reset backoff to start value.
+        // Successful handshake — reset backoff and failure counter.
+        receivedHello = true;
+        consecutiveFailures = 0;
         backoffMs = 1000;
       }
       opts.onMessage?.(env);
@@ -72,14 +104,11 @@ export function openChannel(opts: ChannelOptions = {}): { close(): void } {
         opts.onStatus?.("closed");
         return;
       }
-      // Normal close (1000) without explicit client close is treated as abnormal — reconnect.
-      // Also code 1005 (no status) is abnormal. Only explicit close() sets closed=true.
-      // For tests, any close while not closed should reconnect.
-      // Check if it was a normal closure initiated by server? Still reconnect unless we explicitly closed.
-      // Use clean flag: if ev.wasClean and code 1000, we still consider it abnormal for persistent channel.
-      // But we respect explicit close only.
-      if (ev.code === 1000 && ev.wasClean && closed) {
-        opts.onStatus?.("closed");
+      if (!receivedHello) {
+        consecutiveFailures += 1;
+      }
+      if (isAuthCloseCode(ev.code) || consecutiveFailures >= maxFailures) {
+        failChannel(ev.code);
         return;
       }
       scheduleReconnect();

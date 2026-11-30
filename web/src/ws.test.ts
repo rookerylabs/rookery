@@ -37,6 +37,7 @@ function createStubWebSocket() {
 describe("ws client", () => {
   beforeEach(() => {
     vi.useFakeTimers();
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
   });
   afterEach(() => {
     vi.useRealTimers();
@@ -143,6 +144,59 @@ describe("ws client", () => {
     last.trigger("close", { code: 1006, wasClean: false });
     vi.advanceTimersByTime(30000);
     expect(instances.length).toBe(8);
+    ch.close();
+  });
+
+  it("applies randomized jitter to reconnect backoff", () => {
+    const { Stub, instances } = createStubWebSocket();
+    vi.stubGlobal("WebSocket", Stub);
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    const ch = openChannel({ url: "ws://test/api/ws" });
+    instances[0].trigger("close", { code: 1006, wasClean: false });
+    vi.advanceTimersByTime(799);
+    expect(instances.length).toBe(1);
+    vi.advanceTimersByTime(1);
+    expect(instances.length).toBe(2);
+    ch.close();
+  });
+
+  it("stops reconnecting and calls onAuthFailure on auth close code", () => {
+    const { Stub, instances } = createStubWebSocket();
+    vi.stubGlobal("WebSocket", Stub);
+    const onAuthFailure = vi.fn();
+    const statuses: string[] = [];
+    const ch = openChannel({
+      url: "ws://test/api/ws",
+      onAuthFailure,
+      onStatus: (s) => statuses.push(s),
+    });
+    instances[0].trigger("close", { code: 4401, wasClean: true });
+    expect(onAuthFailure).toHaveBeenCalledWith({ code: 4401, consecutiveFailures: 1 });
+    expect(statuses[statuses.length - 1]).toBe("closed");
+    vi.advanceTimersByTime(60000);
+    expect(instances.length).toBe(1);
+    ch.close();
+  });
+
+  it("stops infinite retries after maxConsecutiveFailures without hello", () => {
+    const { Stub, instances } = createStubWebSocket();
+    vi.stubGlobal("WebSocket", Stub);
+    const onAuthFailure = vi.fn();
+    const ch = openChannel({
+      url: "ws://test/api/ws",
+      maxConsecutiveFailures: 3,
+      onAuthFailure,
+    });
+    instances[0].trigger("close", { code: 1006, wasClean: false });
+    vi.advanceTimersByTime(1000);
+    expect(instances.length).toBe(2);
+    instances[1].trigger("close", { code: 1006, wasClean: false });
+    vi.advanceTimersByTime(2000);
+    expect(instances.length).toBe(3);
+    instances[2].trigger("close", { code: 1006, wasClean: false });
+    expect(onAuthFailure).toHaveBeenCalledWith({ code: 1006, consecutiveFailures: 3 });
+    vi.advanceTimersByTime(60000);
+    expect(instances.length).toBe(3);
     ch.close();
   });
 });

@@ -1,9 +1,9 @@
 import type { AuthState } from "./lib";
 
 export const defaultAuth: AuthState = {
-  required: false,
-  authenticated: true,
-  readOnly: false,
+  required: true,
+  authenticated: false,
+  readOnly: true,
   setupNeeded: false,
   onboarding: false,
   username: "",

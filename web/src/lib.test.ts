@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { diskPct, fmtRate, insertIntoSection, lineDiff, stateClass, stateLabel } from "./lib";
+import { diskPct, escapeCsvCell, fmtRate, insertIntoSection, lineDiff, sanitizeHexColor, stateClass, stateLabel } from "./lib";
 
 describe("state helpers", () => {
   it("classifies active states", () => {
@@ -20,6 +20,37 @@ describe("editor helpers", () => {
 
   it("computes added and removed lines", () => {
     expect(lineDiff("a\nb", "a\nc").map(([op]) => op)).toEqual([" ", "-", "+"]);
+  });
+
+  it("handles large inputs without OOM using linear-memory fallback", () => {
+    const beforeLines = ["header", ...Array.from({ length: 1600 }, (_, i) => `old-${i}`), "footer"];
+    const afterLines = ["header", ...Array.from({ length: 1600 }, (_, i) => `new-${i}`), "footer"];
+    const diff = lineDiff(beforeLines.join("\n"), afterLines.join("\n"));
+    expect(diff[0]).toEqual([" ", "header"]);
+    expect(diff[diff.length - 1]).toEqual([" ", "footer"]);
+    const reconstructedBefore = diff.filter(([op]) => op !== "+").map(([, line]) => line);
+    const reconstructedAfter = diff.filter(([op]) => op !== "-").map(([, line]) => line);
+    expect(reconstructedBefore).toEqual(beforeLines);
+    expect(reconstructedAfter).toEqual(afterLines);
+  });
+
+  it("sanitizes CSV formula cells and quotes embedded quotes", () => {
+    expect(escapeCsvCell("normal")).toBe('"normal"');
+    expect(escapeCsvCell('say "hi"')).toBe('"say ""hi"""');
+    expect(escapeCsvCell("=SUM(A1:A2)")).toBe("\"'=SUM(A1:A2)\"");
+    expect(escapeCsvCell("+1+2")).toBe("\"'+1+2\"");
+    expect(escapeCsvCell("-cmd")).toBe("\"'-cmd\"");
+    expect(escapeCsvCell("@evil")).toBe("\"'@evil\"");
+    expect(escapeCsvCell("\t=1")).toBe("\"'\t=1\"");
+    expect(escapeCsvCell("\r=1")).toBe("\"'\r=1\"");
+  });
+
+  it("validates hex colors strictly", () => {
+    expect(sanitizeHexColor("#1a2B3c", "#000000")).toBe("#1a2B3c");
+    expect(sanitizeHexColor("red; background-image: url(x)", "#123456")).toBe("#123456");
+    expect(sanitizeHexColor("#fff", "#123456")).toBe("#123456");
+    expect(sanitizeHexColor("", "#123456")).toBe("#123456");
+    expect(sanitizeHexColor(undefined, "#123456")).toBe("#123456");
   });
 });
 

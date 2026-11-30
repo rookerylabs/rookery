@@ -1,4 +1,4 @@
-import { StreamLanguage } from "@codemirror/language";
+import { StreamLanguage, StringStream } from "@codemirror/language";
 
 // SyntaxIssue is one structural problem with a 1-based line number.
 export type SyntaxIssue = { line: number; message: string };
@@ -60,11 +60,11 @@ export function tokenizeLine(line: string): (string | null)[] {
  * but operates incrementally via the CodeMirror StringStream API.
  * This is the single source of truth for highlighting.
  */
-export function quadletToken(stream: any): string | null {
-  if (stream.sol() && (stream.match(/^\s*[#;].*/) as any)) return "comment";
-  if (stream.sol() && (stream.match(/^\s*\[[^\]]*\]\s*$/) as any)) return "keyword";
-  if (stream.sol() && (stream.match(/^\s*[A-Za-z][\w.-]*(?=\s*=)/) as any)) return "propertyName";
-  if ((stream.match(/^=/) as any)) return "operator";
+export function quadletToken(stream: StringStream): string | null {
+  if (stream.sol() && stream.match(/^\s*[#;].*/)) return "comment";
+  if (stream.sol() && stream.match(/^\s*\[[^\]]*\]\s*$/)) return "keyword";
+  if (stream.sol() && stream.match(/^\s*[A-Za-z][\w.-]*(?=\s*=)/)) return "propertyName";
+  if (stream.match(/^=/)) return "operator";
   stream.skipToEnd();
   return null;
 }
@@ -123,6 +123,11 @@ export function checkQuadletSyntax(content: string): SyntaxIssue[] {
     const eqIdx = line.indexOf("=");
     if (eqIdx === -1) {
       issues.push({ line: firstLineNo, message: `expected key=value, got ${JSON.stringify(line)}` });
+      continue;
+    }
+    const key = line.slice(0, eqIdx).trim();
+    if (key === "") {
+      issues.push({ line: firstLineNo, message: `empty key in ${JSON.stringify(line)}` });
       continue;
     }
     if (cur === null) {

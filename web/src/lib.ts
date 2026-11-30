@@ -210,40 +210,115 @@ export function fmtRate(bytesPerSec: number): string {
   return `${(bytesPerSec / 1048576).toFixed(1)} MB/s`;
 }
 
+const MAX_DIFF_CELLS = 2_000_000;
+
 export function lineDiff(before: string, after: string): Array<[string, string]> {
   const a = before.split("\n");
   const b = after.split("\n");
-  const dp = Array.from({ length: a.length + 1 }, () => new Array<number>(b.length + 1).fill(0));
-  for (let i = a.length - 1; i >= 0; i--) {
-    for (let j = b.length - 1; j >= 0; j--) {
-      dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
-    }
+
+  let start = 0;
+  while (start < a.length && start < b.length && a[start] === b[start]) {
+    start++;
   }
+  let endA = a.length;
+  let endB = b.length;
+  while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) {
+    endA--;
+    endB--;
+  }
+
   const out: Array<[string, string]> = [];
-  let i = 0;
-  let j = 0;
-  while (i < a.length && j < b.length) {
-    if (a[i] === b[j]) {
-      out.push([" ", a[i]]);
+  for (let k = 0; k < start; k++) {
+    out.push([" ", a[k]]);
+  }
+
+  const midA = endA - start;
+  const midB = endB - start;
+
+  if (midA * midB > MAX_DIFF_CELLS) {
+    // Linear-memory fallback so huge files never OOM the browser tab.
+    let i = start;
+    let j = start;
+    const lookahead = 64;
+    while (i < endA && j < endB) {
+      if (a[i] === b[j]) {
+        out.push([" ", a[i]]);
+        i++;
+        j++;
+        continue;
+      }
+      let matchI = -1;
+      for (let d = 1; d <= lookahead && i + d < endA; d++) {
+        if (a[i + d] === b[j]) {
+          matchI = i + d;
+          break;
+        }
+      }
+      let matchJ = -1;
+      for (let d = 1; d <= lookahead && j + d < endB; d++) {
+        if (a[i] === b[j + d]) {
+          matchJ = j + d;
+          break;
+        }
+      }
+      if (matchI !== -1 && (matchJ === -1 || matchI - i <= matchJ - j)) {
+        while (i < matchI) out.push(["-", a[i++]]);
+      } else if (matchJ !== -1) {
+        while (j < matchJ) out.push(["+", b[j++]]);
+      } else {
+        out.push(["-", a[i++]]);
+        out.push(["+", b[j++]]);
+      }
+    }
+    while (i < endA) out.push(["-", a[i++]]);
+    while (j < endB) out.push(["+", b[j++]]);
+  } else if (midA > 0 || midB > 0) {
+    const dp = Array.from({ length: midA + 1 }, () => new Uint32Array(midB + 1));
+    for (let i = midA - 1; i >= 0; i--) {
+      for (let j = midB - 1; j >= 0; j--) {
+        dp[i][j] = a[start + i] === b[start + j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while (i < midA && j < midB) {
+      if (a[start + i] === b[start + j]) {
+        out.push([" ", a[start + i]]);
+        i++;
+        j++;
+      } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+        out.push(["-", a[start + i]]);
+        i++;
+      } else {
+        out.push(["+", b[start + j]]);
+        j++;
+      }
+    }
+    while (i < midA) {
+      out.push(["-", a[start + i]]);
       i++;
-      j++;
-    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
-      out.push(["-", a[i]]);
-      i++;
-    } else {
-      out.push(["+", b[j]]);
+    }
+    while (j < midB) {
+      out.push(["+", b[start + j]]);
       j++;
     }
   }
-  while (i < a.length) {
-    out.push(["-", a[i]]);
-    i++;
-  }
-  while (j < b.length) {
-    out.push(["+", b[j]]);
-    j++;
+
+  for (let k = endA; k < a.length; k++) {
+    out.push([" ", a[k]]);
   }
   return out;
+}
+
+export const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+
+export function sanitizeHexColor(color: string | undefined | null, fallback: string): string {
+  return color && HEX_COLOR_RE.test(color) ? color : fallback;
+}
+
+export function escapeCsvCell(value: string): string {
+  const safe = /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
+  return `"${safe.replace(/"/g, '""')}"`;
 }
 
 export function insertIntoSection(text: string, section: string, lines: string[]): string {
