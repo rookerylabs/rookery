@@ -371,6 +371,7 @@ func (s *Server) handleDeleteResource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r, "resource.delete", scope, map[string]any{"kind": kind, "name": name})
+	s.broadcastEvent("resources.changed", map[string]any{"scope": scope, "kind": kind, "name": name, "action": "delete"})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 

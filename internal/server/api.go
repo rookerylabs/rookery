@@ -445,6 +445,7 @@ func (s *Server) applySave(r *http.Request, area Area, name, path, content strin
 			warnings = append(warnings, "git: "+err.Error())
 		}
 	}
+	s.broadcastEvent("units.changed", map[string]any{"scope": area.Label, "unit": name, "action": "save"})
 	return validation, warnings, true, nil
 }
 
@@ -492,6 +493,7 @@ func (s *Server) handleDeleteUnit(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.audit(r, "unit.delete", area.Label+"/"+name, map[string]any{"scope": area.Label, "unit": name})
+	s.broadcastEvent("units.changed", map[string]any{"scope": area.Label, "unit": name, "action": "delete"})
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": name, "warnings": warnings})
 }
 
@@ -639,6 +641,7 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r, "unit."+req.Action, area.Label+"/"+name, map[string]any{"scope": area.Label, "unit": name, "service": service})
+	s.broadcastEvent("units.changed", map[string]any{"scope": area.Label, "unit": name, "action": req.Action})
 	writeJSON(w, http.StatusOK, map[string]any{"unit": s.unitJSONForState(r, area, name, path), "warnings": []string{}})
 }
 
@@ -711,6 +714,7 @@ func (s *Server) handleBulkAction(w http.ResponseWriter, r *http.Request) {
 		results = append(results, res)
 	}
 	s.audit(r, "unit.bulk."+req.Action, "units", map[string]any{"units": req.Units, "results": results})
+	s.broadcastEvent("units.changed", map[string]any{"action": "bulk." + req.Action})
 	writeJSON(w, http.StatusOK, map[string]any{"results": results})
 }
 

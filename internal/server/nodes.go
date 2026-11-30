@@ -257,6 +257,7 @@ func (s *Server) handleNodeLabels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r, "node.labels", id, map[string]any{"labels": req.Labels})
+	s.broadcastEvent("nodes.changed", map[string]any{"node": id, "action": "labels"})
 	writeJSON(w, http.StatusOK, map[string]any{"updated": true, "nodes": s.nodeInventory(r)})
 }
 
@@ -293,6 +294,7 @@ func (s *Server) handleNodeAppearance(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r, "node.appearance", id, map[string]any{"color": color, "displayName": displayName})
+	s.broadcastEvent("nodes.changed", map[string]any{"node": id, "action": "appearance"})
 	writeJSON(w, http.StatusOK, map[string]any{"updated": true, "nodes": s.nodeInventory(r)})
 }
 
@@ -351,6 +353,7 @@ func (s *Server) handleAddNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r, "node.add", area.NodeID, map[string]any{"target": req.Target, "scope": area.Label})
+	s.broadcastEvent("nodes.changed", map[string]any{"node": area.NodeID, "action": "add"})
 	writeJSON(w, http.StatusOK, map[string]any{"nodes": s.nodeInventory(r)})
 }
 
@@ -394,6 +397,7 @@ func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r, "node.delete", id, nil)
+	s.broadcastEvent("nodes.changed", map[string]any{"node": id, "action": "delete"})
 	writeJSON(w, http.StatusOK, map[string]any{"nodes": s.nodeInventory(r)})
 }
 

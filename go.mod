@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/coder/websocket v1.8.15
-	github.com/rookerylabs/rookery-agent-api v0.7.0
+	github.com/rookerylabs/rookery-agent-api v0.8.0
 	modernc.org/sqlite v1.63.0
 )
 

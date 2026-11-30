@@ -82,6 +82,7 @@ func (s *Server) handlePruneImages(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		s.audit(r, "images.prune", "all", map[string]any{"all": true, "removed": count})
+		s.broadcastEvent("resources.changed", map[string]any{"kind": "image", "action": "prune"})
 		writeJSON(w, http.StatusOK, map[string]any{"reclaimedBytes": reclaimed, "removed": count, "scopeErrors": scopeErrors})
 		return
 	}
@@ -94,5 +95,7 @@ func (s *Server) handlePruneImages(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	s.audit(r, "images.prune", "dangling", map[string]any{"reclaimedBytes": reclaimed})
+	s.broadcastEvent("resources.changed", map[string]any{"kind": "image", "action": "prune"})
 	writeJSON(w, http.StatusOK, map[string]any{"reclaimedBytes": reclaimed})
 }

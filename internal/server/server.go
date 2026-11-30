@@ -164,6 +164,7 @@ type Server struct {
 	loginLimiter  *authRateLimiter
 	crossOrigin   *http.CrossOriginProtection
 	wsConns       atomic.Int64
+	wsHub         *wsHub
 	oidc          *oidc.Client
 	oidcStates    *oidcStates
 	selinux       func() bool
@@ -186,10 +187,15 @@ func (s *Server) AddAreas(areas ...Area) {
 	for _, a := range s.areas {
 		known[a.Label] = true
 	}
+	added := false
 	for _, a := range areas {
 		if !known[a.Label] {
 			s.areas = append(s.areas, a)
+			added = true
 		}
+	}
+	if added {
+		s.broadcastEvent("nodes.changed", map[string]any{"action": "discover"})
 	}
 }
 
@@ -241,6 +247,7 @@ func New(opts Options) *Server {
 		trustProxy:    opts.TrustProxyHeaders,
 		loginLimiter:  newAuthRateLimiter(30, 5*time.Minute),
 		crossOrigin:   http.NewCrossOriginProtection(),
+		wsHub:         newWSHub(),
 		oidc:          opts.OIDC,
 		oidcStates:    newOIDCStates(),
 		selinux:       opts.SELinux,
@@ -386,7 +393,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("X-Frame-Options", "DENY")
 	h.Set("Referrer-Policy", "no-referrer")
-	h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
+	h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; worker-src 'self'; manifest-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
 	if strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/metrics" {
 		h.Set("Cache-Control", "no-store")
 	}

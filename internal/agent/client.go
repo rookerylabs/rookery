@@ -130,13 +130,13 @@ func (c *Client) GPUs(ctx context.Context) ([]api.GPUDevice, error) {
 
 // DeleteResource removes a network/volume/image from a scope's podman store.
 func (c *Client) DeleteResource(ctx context.Context, scope, kind, name string) error {
-	path := scoped(api.PathResources, scope) + "&kind=" + url.QueryEscape(kind) + "&name=" + url.QueryEscape(name)
+	path := scoped(api.PathResources, scope) + "&" + api.KindParam + "=" + url.QueryEscape(kind) + "&" + api.NameParam + "=" + url.QueryEscape(name)
 	return c.do(ctx, http.MethodDelete, path, nil)
 }
 
 // InspectResource returns the raw podman inspect JSON for a resource in a scope.
 func (c *Client) InspectResource(ctx context.Context, scope, kind, name string) ([]byte, error) {
-	path := api.PathResources + "/inspect?" + api.ScopeParam + "=" + url.QueryEscape(scope) + "&kind=" + url.QueryEscape(kind) + "&name=" + url.QueryEscape(name)
+	path := api.PathResourcesInspect + "?" + api.ScopeParam + "=" + url.QueryEscape(scope) + "&" + api.KindParam + "=" + url.QueryEscape(kind) + "&" + api.NameParam + "=" + url.QueryEscape(name)
 	var raw json.RawMessage
 	err := c.do(ctx, http.MethodGet, path, &raw)
 	return raw, err
@@ -186,24 +186,24 @@ func (c *Client) raw(ctx context.Context, method, path string, body []byte) ([]b
 
 // UnitFile returns the raw Quadlet file contents for a unit in a scope.
 func (c *Client) UnitFile(ctx context.Context, scope, name string) ([]byte, error) {
-	return c.raw(ctx, http.MethodGet, scoped(api.UnitFileURL(url.PathEscape(name)), scope), nil)
+	return c.raw(ctx, http.MethodGet, scoped(api.UnitFileURL(name), scope), nil)
 }
 
 // WriteUnitFile writes a unit's contents in a scope and daemon-reloads there.
 func (c *Client) WriteUnitFile(ctx context.Context, scope, name string, data []byte) error {
-	_, err := c.raw(ctx, http.MethodPut, scoped(api.UnitFileURL(url.PathEscape(name)), scope), data)
+	_, err := c.raw(ctx, http.MethodPut, scoped(api.UnitFileURL(name), scope), data)
 	return err
 }
 
 // DeleteUnitFile removes a unit file in a scope and daemon-reloads there.
 func (c *Client) DeleteUnitFile(ctx context.Context, scope, name string) error {
-	_, err := c.raw(ctx, http.MethodDelete, scoped(api.UnitFileURL(url.PathEscape(name)), scope), nil)
+	_, err := c.raw(ctx, http.MethodDelete, scoped(api.UnitFileURL(name), scope), nil)
 	return err
 }
 
 // Validate dry-runs content through the agent host's own Quadlet generator.
 func (c *Client) Validate(ctx context.Context, scope, name string, content []byte) (quadlet.ValidationResult, error) {
-	path := scoped(api.UnitValidateURL(url.PathEscape(name)), scope)
+	path := scoped(api.UnitValidateURL(name), scope)
 	b, err := c.raw(ctx, http.MethodPost, path, content)
 	if err != nil {
 		return quadlet.ValidationResult{}, err
@@ -226,11 +226,11 @@ func (c *Client) Logs(ctx context.Context, scope, name string, lines int, since 
 	q := url.Values{}
 	q.Set(api.ScopeParam, scope)
 	if lines > 0 {
-		q.Set("lines", strconv.Itoa(lines))
+		q.Set(api.LinesParam, strconv.Itoa(lines))
 	}
 	if since != "" {
-		q.Set("since", since)
+		q.Set(api.SinceParam, since)
 	}
-	b, err := c.raw(ctx, http.MethodGet, api.UnitLogsURL(url.PathEscape(name))+"?"+q.Encode(), nil)
+	b, err := c.raw(ctx, http.MethodGet, api.UnitLogsURL(name)+"?"+q.Encode(), nil)
 	return string(b), err
 }

@@ -26,6 +26,57 @@ const (
 	maxWSConns  = 64
 )
 
+// wsHub fans server-side change notifications out to connected WebSocket
+// clients without ever blocking API mutation handlers.
+type wsHub struct {
+	mu      sync.RWMutex
+	clients map[chan WsEnvelope]struct{}
+}
+
+func newWSHub() *wsHub {
+	return &wsHub{clients: map[chan WsEnvelope]struct{}{}}
+}
+
+func (h *wsHub) register() chan WsEnvelope {
+	ch := make(chan WsEnvelope, 16)
+	h.mu.Lock()
+	h.clients[ch] = struct{}{}
+	h.mu.Unlock()
+	return ch
+}
+
+func (h *wsHub) unregister(ch chan WsEnvelope) {
+	h.mu.Lock()
+	delete(h.clients, ch)
+	h.mu.Unlock()
+}
+
+func (h *wsHub) broadcast(eventType string, data any) {
+	if h == nil {
+		return
+	}
+	var raw json.RawMessage
+	if data != nil {
+		raw = mustMarshal(data)
+	}
+	env := WsEnvelope{Type: eventType, Data: raw}
+	h.mu.RLock()
+	for ch := range h.clients {
+		select {
+		case ch <- env:
+		default:
+			// Drop if client buffer is full; periodic polling catches up.
+		}
+	}
+	h.mu.RUnlock()
+}
+
+func (s *Server) broadcastEvent(eventType string, data any) {
+	if s.wsHub != nil {
+		s.wsHub.broadcast(eventType, data)
+	}
+}
+
 // handleWS upgrades GET /api/ws to a WebSocket. Auth is already enforced
 // by Server.ServeHTTP (authRequired / readOnlyAllowed). This handler must
 // be registered as "GET /api/ws" so the existing gate applies unchanged.
@@ -78,6 +129,23 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	if err := writeJSON(WsEnvelope{Type: "hello", Data: helloData}); err != nil {
 		return
 	}
+
+	// Register for server-side change broadcasts.
+	events := s.wsHub.register()
+	defer s.wsHub.unregister(events)
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case env := <-events:
+				if err := writeJSON(env); err != nil {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
 
 	// Keepalive: periodic websocket pings (30s) + session liveness check.
 	go func() {

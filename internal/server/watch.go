@@ -40,6 +40,9 @@ func (s *Server) pollFailures(ctx context.Context, prev map[string]string, basel
 		if baseline {
 			return
 		}
+		if state != was && was != "" {
+			s.broadcastEvent("units.changed", map[string]any{"scope": areaLabel, "unit": unitName, "state": state})
+		}
 		switch {
 		case state == "failed" && was != "failed" && was != "":
 			if cooldown > 0 && time.Since(lastAlert[key]) < cooldown {

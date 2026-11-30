@@ -217,12 +217,12 @@ func (s *Server) handleAgentPutUnit(w http.ResponseWriter, r *http.Request, area
 	}
 	warnings := []string{}
 	if req.Restart {
-		service, _ := quadlet.ServiceName(name)
-		if err := area.Agent.Action(r.Context(), area.AgentScope, service, papi.ActionRestart); err != nil {
+		if err := area.Agent.Action(r.Context(), area.AgentScope, name, papi.ActionRestart); err != nil {
 			warnings = append(warnings, "restart: "+err.Error())
 		}
 	}
 	s.audit(r, "unit.save", area.Label+"/"+name, map[string]any{"scope": area.Label, "unit": name, "created": created, "restart": req.Restart, "via": "agent"})
+	s.broadcastEvent("units.changed", map[string]any{"scope": area.Label, "unit": name, "action": "save"})
 	uj := s.agentUnit(r, area, name)
 	enrichFromContent(&uj, name, []byte(req.Content))
 	writeJSON(w, http.StatusOK, map[string]any{"unit": uj, "validation": validation, "created": created, "warnings": warnings})
@@ -235,13 +235,13 @@ func (s *Server) handleAgentDeleteUnit(w http.ResponseWriter, r *http.Request, a
 		httpError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	service, _ := quadlet.ServiceName(name)
-	_ = area.Agent.Action(r.Context(), area.AgentScope, service, papi.ActionStop) // best effort
+	_ = area.Agent.Action(r.Context(), area.AgentScope, name, papi.ActionStop) // best effort
 	if err := area.Agent.DeleteUnitFile(r.Context(), area.AgentScope, name); err != nil {
 		httpError(w, http.StatusBadGateway, err.Error())
 		return
 	}
 	s.audit(r, "unit.delete", area.Label+"/"+name, map[string]any{"scope": area.Label, "unit": name, "via": "agent"})
+	s.broadcastEvent("units.changed", map[string]any{"scope": area.Label, "unit": name, "action": "delete"})
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": name, "warnings": []string{}})
 }
 
@@ -272,6 +272,7 @@ func (s *Server) setAgentInstall(w http.ResponseWriter, r *http.Request, area Ar
 	}
 	service, _ := quadlet.ServiceName(name)
 	s.audit(r, "unit."+action, area.Label+"/"+name, map[string]any{"scope": area.Label, "unit": name, "service": service, "via": "agent"})
+	s.broadcastEvent("units.changed", map[string]any{"scope": area.Label, "unit": name, "action": action})
 	uj := s.agentUnit(r, area, name)
 	enrichFromContent(&uj, name, []byte(content))
 	writeJSON(w, http.StatusOK, map[string]any{"unit": uj, "warnings": warnings})
@@ -337,13 +338,14 @@ func (s *Server) handleAgentAction(w http.ResponseWriter, r *http.Request, area 
 		return
 	}
 	service, _ := quadlet.ServiceName(name)
-	if err := area.Agent.Action(r.Context(), area.AgentScope, service, req.Action); err != nil {
+	if err := area.Agent.Action(r.Context(), area.AgentScope, name, req.Action); err != nil {
 		httpError(w, http.StatusBadGateway, err.Error())
 		return
 	}
 	s.audit(r, "unit."+req.Action, area.Label+"/"+name, map[string]any{
 		"scope": area.Label, "unit": name, "service": service, "via": "agent",
 	})
+	s.broadcastEvent("units.changed", map[string]any{"scope": area.Label, "unit": name, "action": req.Action})
 	uj := s.agentUnit(r, area, name)
 	// Enrich from current file so the response matches local handleAction shape.
 	if data, err := area.Agent.UnitFile(r.Context(), area.AgentScope, name); err == nil {

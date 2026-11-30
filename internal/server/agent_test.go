@@ -299,8 +299,8 @@ func TestAgentActionRoutesToAgent(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("status %d, body %s", w.Code, w.Body)
 	}
-	if gotAction.action != "restart" || gotAction.name != "ntfy.service" || gotAction.scope != "tobagin" {
-		t.Errorf("agent got %+v, want name=ntfy.service action=restart scope=tobagin", gotAction)
+	if gotAction.action != "restart" || gotAction.name != "ntfy.container" || gotAction.scope != "tobagin" {
+		t.Errorf("agent got %+v, want name=ntfy.container action=restart scope=tobagin", gotAction)
 	}
 }
 

@@ -455,3 +455,45 @@ func TestWSViewerAndShareAndToken(t *testing.T) {
 		c.Close(websocket.StatusNormalClosure, "")
 	}
 }
+
+func TestWSBroadcastsUnitEvents(t *testing.T) {
+	srv, hs := newWSServer(t, Options{
+		Areas:    []Area{{Label: "system", Scope: systemd.Scope{}, Dirs: []string{t.TempDir()}}},
+		Systemd:  &fakeSystemd{},
+		Validate: okValidator,
+		Version:  "test",
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	c, _, err := websocket.Dial(ctx, wsURL(hs), nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer c.Close(websocket.StatusNormalClosure, "")
+	// Consume initial hello envelope.
+	if _, _, err := c.Read(ctx); err != nil {
+		t.Fatalf("read hello: %v", err)
+	}
+
+	// Trigger a unit save via HTTP API and expect a units.changed broadcast.
+	rec, _ := doJSON(t, srv, "PUT", "/api/units/system/demo.container", `{"content":"[Container]\nImage=alpine\n"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT unit failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	_, data, err := c.Read(ctx)
+	if err != nil {
+		t.Fatalf("read broadcast: %v", err)
+	}
+	var env WsEnvelope
+	if err := json.Unmarshal(data, &env); err != nil {
+		t.Fatalf("unmarshal broadcast: %v", err)
+	}
+	if env.Type != "units.changed" {
+		t.Fatalf("event type = %q, want units.changed (data=%s)", env.Type, env.Data)
+	}
+	if !strings.Contains(string(env.Data), "demo.container") {
+		t.Errorf("broadcast data %s missing unit name", env.Data)
+	}
+}

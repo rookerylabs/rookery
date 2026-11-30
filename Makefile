@@ -1,7 +1,7 @@
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS := -s -w -X main.version=$(VERSION)
 
-.PHONY: web build run test vet fmt check clean cross test-web e2e
+.PHONY: web build run test vet fmt check clean cross wasm test-web e2e
 
 web:
 	npm --prefix web ci
@@ -35,6 +35,14 @@ e2e:
 cross: web
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags '$(LDFLAGS)' -o dist/rookery-linux-amd64 ./cmd/rookery
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags '$(LDFLAGS)' -o dist/rookery-linux-arm64 ./cmd/rookery
+
+# Zero-backend WebAssembly Quadlet converter for embedding on the website.
+wasm:
+	mkdir -p dist
+	GOOS=js GOARCH=wasm go build -trimpath -ldflags '-s -w' -o dist/quadlet-convert.wasm ./cmd/quadlet-wasm
+	@wasm_exec=$$(go env GOROOT)/lib/wasm/wasm_exec.js; \
+	  if [ ! -f "$$wasm_exec" ]; then wasm_exec=$$(go env GOROOT)/misc/wasm/wasm_exec.js; fi; \
+	  cp "$$wasm_exec" dist/wasm_exec.js
 
 clean:
 	rm -rf rookery dist web/dist web/node_modules

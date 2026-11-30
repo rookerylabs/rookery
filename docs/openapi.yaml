@@ -1,0 +1,349 @@
+openapi: 3.1.0
+info:
+  title: Rookery Control Plane API
+  version: 0.8.0
+  description: |
+    HTTP and WebSocket API for Rookery — a Quadlet-native control plane for
+    Podman hosts. Designed for the embedded PWA, automation scripts, and
+    native mobile/desktop companion apps.
+
+    ### Companion App Pairing URI
+    When an admin creates an API token in **Settings → Tokens**, Rookery renders
+    a one-time QR code encoding:
+    `rookery://pair?url=<url-encoded-origin>&token=<bearer-token>&name=<token-name>&role=<admin|viewer>`
+
+    ### Real-Time Events (`GET /api/ws`)
+    Authenticated clients can upgrade `GET /api/ws` to receive JSON envelopes:
+    - `hello`: `{ "version": "..." }`
+    - `ping` / `pong`: keepalive echo
+    - `units.changed`: `{ "scope"?: "...", "unit"?: "...", "action"?: "...", "state"?: "..." }`
+    - `resources.changed`: `{ "scope"?: "...", "kind"?: "...", "name"?: "...", "action"?: "..." }`
+    - `nodes.changed`: `{ "node"?: "...", "action"?: "..." }`
+servers:
+  - url: http://127.0.0.1:7665
+    description: Local Rookery instance
+security:
+  - bearerAuth: []
+  - sessionCookie: []
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: Scoped API token minted via POST /api/tokens (admin or viewer)
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: rookery_session
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+    Unit:
+      type: object
+      properties:
+        name: { type: string }
+        kind: { type: string, enum: [container, pod, network, volume, kube, image, build] }
+        scope: { type: string }
+        scopeKind: { type: string, enum: [rootful, rootless] }
+        scopeUser: { type: string }
+        node: { type: string }
+        service: { type: string }
+        load: { type: string }
+        active: { type: string }
+        sub: { type: string }
+        unitFile: { type: string }
+        result: { type: string }
+        exitCode: { type: integer }
+        restarts: { type: integer }
+        image: { type: string }
+        health: { type: string }
+    NodeInventory:
+      type: object
+      properties:
+        id: { type: string }
+        local: { type: boolean }
+        displayName: { type: string }
+        color: { type: string, pattern: "^#[0-9a-fA-F]{6}$" }
+        units: { type: integer }
+        running: { type: integer }
+        failed: { type: integer }
+        labels:
+          type: array
+          items: { type: string }
+    APIToken:
+      type: object
+      properties:
+        name: { type: string }
+        role: { type: string, enum: [admin, viewer] }
+        expiresAt: { type: string, format: date-time }
+        lastUsedAt: { type: string, format: date-time }
+        createdAt: { type: string }
+paths:
+  /api/auth:
+    get:
+      summary: Inspect authentication status and OIDC config
+      security: []
+      responses:
+        "200":
+          description: Auth status payload
+  /api/login:
+    post:
+      summary: Sign in with username/email and password
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [password]
+              properties:
+                username: { type: string }
+                password: { type: string }
+      responses:
+        "200": { description: Authenticated; sets rookery_session cookie }
+        "401": { description: Invalid credentials }
+        "429": { description: Rate limited }
+  /api/logout:
+    post:
+      summary: Revoke current browser session
+      responses:
+        "200": { description: Signed out }
+  /api/units:
+    get:
+      summary: List Quadlet units across all scopes
+      responses:
+        "200":
+          description: Units list and scope metadata
+  /api/units/{scope}/{name}:
+    get:
+      summary: Read one Quadlet unit and its raw file content
+      parameters:
+        - name: scope
+          in: path
+          required: true
+          schema: { type: string }
+        - name: name
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Unit details and content }
+    put:
+      summary: Validate and atomically save a Quadlet unit (admin)
+      parameters:
+        - name: scope
+          in: path
+          required: true
+          schema: { type: string }
+        - name: name
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [content]
+              properties:
+                content: { type: string }
+                restart: { type: boolean }
+                baseContent: { type: string }
+      responses:
+        "200": { description: Saved and daemon-reloaded }
+        "409": { description: Base content conflict or read-only dir }
+        "422": { description: Validation failed }
+    delete:
+      summary: Stop and delete a Quadlet unit file (admin)
+      parameters:
+        - name: scope
+          in: path
+          required: true
+          schema: { type: string }
+        - name: name
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Deleted }
+  /api/units/{scope}/{name}/action:
+    post:
+      summary: Execute lifecycle verb (start, stop, restart, enable, disable) (admin)
+      parameters:
+        - name: scope
+          in: path
+          required: true
+          schema: { type: string }
+        - name: name
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [action]
+              properties:
+                action: { type: string, enum: [start, stop, restart, enable, disable] }
+      responses:
+        "200": { description: Updated unit state }
+  /api/units/bulk-action:
+    post:
+      summary: Execute start/stop/restart on up to 100 units (admin)
+      responses:
+        "200": { description: Per-unit action results }
+  /api/units/{scope}/{name}/logs:
+    get:
+      summary: Tail or SSE-stream journalctl logs for a unit
+      parameters:
+        - name: scope
+          in: path
+          required: true
+          schema: { type: string }
+        - name: name
+          in: path
+          required: true
+          schema: { type: string }
+        - name: lines
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 5000 }
+        - name: follow
+          in: query
+          schema: { type: string, enum: ["0", "1"] }
+        - name: since
+          in: query
+          schema: { type: string }
+      responses:
+        "200": { description: SSE log stream }
+  /api/validate:
+    post:
+      summary: Dry-run validate a candidate Quadlet file on its target host
+      responses:
+        "200": { description: ValidationResult with structured issues }
+  /api/convert:
+    post:
+      summary: Convert podman run, Docker Compose, or podman inspect to Quadlet
+      responses:
+        "200": { description: Generated Quadlet drafts and warnings }
+  /api/resources:
+    get:
+      summary: List live Podman networks, volumes, and images
+      responses:
+        "200": { description: Live resource inventory }
+    delete:
+      summary: Remove an unused network, volume, or image (admin)
+      parameters:
+        - name: scope
+          in: query
+          required: true
+          schema: { type: string }
+        - name: kind
+          in: query
+          required: true
+          schema: { type: string, enum: [network, volume, image] }
+        - name: name
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Deleted }
+  /api/resources/inspect:
+    get:
+      summary: Inspect one network, volume, or image
+      parameters:
+        - name: scope
+          in: query
+          required: true
+          schema: { type: string }
+        - name: kind
+          in: query
+          required: true
+          schema: { type: string, enum: [network, volume, image] }
+        - name: name
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Display fields and attached containers }
+  /api/nodes:
+    get:
+      summary: List fleet nodes, host metrics, scopes, and license status
+      responses:
+        "200": { description: Node inventory }
+    post:
+      summary: Add an SSH remote node (admin)
+      responses:
+        "200": { description: Updated node inventory }
+  /api/host:
+    get:
+      summary: Local host metrics and Podman info
+      responses:
+        "200": { description: Host metrics }
+  /api/gpus:
+    get:
+      summary: Local and remote GPU inventory
+      responses:
+        "200": { description: GPU devices }
+  /api/updates:
+    get:
+      summary: Check registry image digest drift across container units
+      responses:
+        "200": { description: Per-unit drift status }
+  /api/tokens:
+    get:
+      summary: List API tokens (admin)
+      responses:
+        "200": { description: Token metadata list }
+    post:
+      summary: Mint a new Bearer API token (admin)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string, pattern: "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$" }
+                role: { type: string, enum: [admin, viewer] }
+                expiresAt: { type: string, format: date-time }
+      responses:
+        "200": { description: Newly minted one-time token }
+  /api/tokens/{name}:
+    delete:
+      summary: Revoke an API token (admin)
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Revoked }
+  /api/backup:
+    get:
+      summary: Export consistent tar.gz backup of rookery.db and Quadlets (admin)
+      responses:
+        "200": { description: application/gzip tar archive }
+  /api/restore:
+    post:
+      summary: Preview (?dryRun=1) or restore a backup tar.gz archive (admin)
+      responses:
+        "200": { description: Preview changes or restore confirmation }
+  /api/ws:
+    get:
+      summary: Upgrade to WebSocket real-time event channel
+      responses:
+        "101": { description: Switching Protocols }
+  /metrics:
+    get:
+      summary: Prometheus text exposition metrics
+      responses:
+        "200": { description: Prometheus metrics }

@@ -183,6 +183,7 @@ func (s *Server) handleUpdateUnit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r, "unit.update", area.Label+"/"+name, map[string]any{"image": image, "warnings": warnings})
+	s.broadcastEvent("units.changed", map[string]any{"scope": area.Label, "unit": name, "action": "update"})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"pulled":   image,
 		"unit":     s.unitJSONFor(r, area, name, path),
@@ -305,6 +306,7 @@ func (s *Server) handleApplyUpdates(w http.ResponseWriter, r *http.Request) {
 	}
 	wg.Wait()
 	s.audit(r, "updates.apply", "updates", map[string]any{"allDrifted": req.AllDrifted, "units": refs, "results": results})
+	s.broadcastEvent("units.changed", map[string]any{"action": "updates.apply"})
 	writeJSON(w, http.StatusOK, map[string]any{"results": results})
 }
 
