@@ -12,6 +12,8 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -33,6 +35,13 @@ jobs:
         run: |
           cd dist
           sha256sum rookery-linux-amd64 rookery-linux-arm64 > SHA256SUMS
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/rookery-linux-amd64
+            dist/rookery-linux-arm64
+            dist/SHA256SUMS
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v2
         with:

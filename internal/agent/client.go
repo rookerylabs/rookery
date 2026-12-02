@@ -11,11 +11,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -26,6 +29,15 @@ import (
 
 const maxAgentResponseBytes = 16 << 20 // 16 MiB cap on agent responses
 
+// TLSOptions configures custom CA trust and/or mutual TLS client certificates
+// when talking to rookery-agent over HTTPS.
+type TLSOptions struct {
+	CAFile   string
+	CAPEM    string
+	CertFile string
+	KeyFile  string
+}
+
 // Client talks to one rookery-agent (one host).
 type Client struct {
 	base  string
@@ -33,11 +45,59 @@ type Client struct {
 	http  *http.Client
 }
 
+// BaseURL returns the configured agent base URL (without trailing slash).
+func (c *Client) BaseURL() string {
+	if c == nil {
+		return ""
+	}
+	return c.base
+}
+
 // New returns a client for the agent at baseURL (e.g. https://10.0.0.5:7666),
-// authenticating with token.
+// authenticating with token using system TLS roots.
 func New(baseURL, token string) *Client {
+	c, _ := NewWithTLS(baseURL, token, TLSOptions{})
+	return c
+}
+
+// NewWithTLS returns a client configured with optional custom CA roots and
+// mutual TLS client credentials.
+func NewWithTLS(baseURL, token string, opts TLSOptions) (*Client, error) {
+	if (opts.CertFile != "") != (opts.KeyFile != "") {
+		return nil, errors.New("agent TLS client cert and key must both be set")
+	}
+	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
+	if opts.CertFile != "" {
+		cert, err := tls.LoadX509KeyPair(opts.CertFile, opts.KeyFile)
+		if err != nil {
+			return nil, fmt.Errorf("load agent client keypair: %w", err)
+		}
+		tlsCfg.Certificates = []tls.Certificate{cert}
+		tlsCfg.MinVersion = tls.VersionTLS13
+	}
+	if opts.CAFile != "" || strings.TrimSpace(opts.CAPEM) != "" {
+		pool, err := x509.SystemCertPool()
+		if err != nil || pool == nil {
+			pool = x509.NewCertPool()
+		}
+		if opts.CAFile != "" {
+			pemBytes, err := os.ReadFile(opts.CAFile)
+			if err != nil {
+				return nil, fmt.Errorf("read agent CA file: %w", err)
+			}
+			if !pool.AppendCertsFromPEM(pemBytes) {
+				return nil, errors.New("parse agent CA file: no valid certificates found")
+			}
+		}
+		if strings.TrimSpace(opts.CAPEM) != "" {
+			if !pool.AppendCertsFromPEM([]byte(opts.CAPEM)) {
+				return nil, errors.New("parse agent CA PEM: no valid certificates found")
+			}
+		}
+		tlsCfg.RootCAs = pool
+	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
-	tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	tr.TLSClientConfig = tlsCfg
 	return &Client{
 		base:  strings.TrimRight(baseURL, "/"),
 		token: token,
@@ -50,7 +110,7 @@ func New(baseURL, token string) *Client {
 				return http.ErrUseLastResponse
 			},
 		},
-	}
+	}, nil
 }
 
 // scoped appends ?scope=<id> to a path.
@@ -233,4 +293,64 @@ func (c *Client) Logs(ctx context.Context, scope, name string, lines int, since 
 	}
 	b, err := c.raw(ctx, http.MethodGet, api.UnitLogsURL(name)+"?"+q.Encode(), nil)
 	return string(b), err
+}
+
+// UpdateUnit pulls the image referenced by name and restarts it on the agent host.
+func (c *Client) UpdateUnit(ctx context.Context, scope, name string) (api.UpdateResult, error) {
+	// Image pulls can take longer than the default 15s metadata timeout.
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+scoped(api.UnitUpdateURL(name), scope), nil)
+	if err != nil {
+		return api.UpdateResult{}, err
+	}
+	req.Header.Set(api.HeaderAuth, "Bearer "+c.token)
+	longClient := *c.http
+	longClient.Timeout = 5 * time.Minute
+	resp, err := longClient.Do(req)
+	if err != nil {
+		return api.UpdateResult{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return api.UpdateResult{}, fmt.Errorf("agent update %s: %s: %s", name, resp.Status, bytes.TrimSpace(b))
+	}
+	var res api.UpdateResult
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxAgentResponseBytes)).Decode(&res); err != nil {
+		return api.UpdateResult{}, err
+	}
+	return res, nil
+}
+
+// PruneImages prunes dangling (or all unused when all=true) images in a scope.
+func (c *Client) PruneImages(ctx context.Context, scope string, all bool) (api.PruneResult, error) {
+	path := scoped(api.PathImagesPrune, scope)
+	if all {
+		path += "&" + api.AllParam + "=true"
+	}
+	var res api.PruneResult
+	err := c.do(ctx, http.MethodPost, path, &res)
+	return res, err
+}
+
+// ListSecrets returns Podman secret metadata for a scope on the agent host.
+func (c *Client) ListSecrets(ctx context.Context, scope string) ([]api.Secret, error) {
+	var out []api.Secret
+	err := c.do(ctx, http.MethodGet, scoped(api.PathSecrets, scope), &out)
+	return out, err
+}
+
+// CreateSecret creates a write-only Podman secret in a scope on the agent host.
+func (c *Client) CreateSecret(ctx context.Context, scope, name, value string) error {
+	payload, err := json.Marshal(api.SecretCreate{Name: name, Value: value})
+	if err != nil {
+		return err
+	}
+	_, err = c.raw(ctx, http.MethodPost, scoped(api.PathSecrets, scope), payload)
+	return err
+}
+
+// DeleteSecret deletes a Podman secret from a scope on the agent host.
+func (c *Client) DeleteSecret(ctx context.Context, scope, name string) error {
+	path := scoped(api.PathSecrets, scope) + "&" + api.NameParam + "=" + url.QueryEscape(name)
+	return c.do(ctx, http.MethodDelete, path, nil)
 }

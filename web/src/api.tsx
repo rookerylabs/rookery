@@ -1,5 +1,58 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { AuthState, GPUDevice, ManagedNode, Resource, sanitizeHexColor, Unit } from "./lib";
+import {
+  AddNodePayload,
+  APIToken,
+  AuthState,
+  AuthStatus,
+  GPUDevice,
+  ManagedNode,
+  MeshConfigSummary,
+  MeshConfigUpdate,
+  MeshPeer,
+  MeshProviderStatus,
+  MeshResponse,
+  MeshStatus,
+  NodeInventory,
+  Resource,
+  sanitizeHexColor,
+  SSHFingerprint,
+  SSHFingerprintResponse,
+  TOTPSetupResponse,
+  Unit,
+} from "./lib";
+
+export type {
+  AddNodePayload,
+  APIToken,
+  AuthState,
+  AuthStatus,
+  ManagedNode,
+  MeshConfigSummary,
+  MeshConfigUpdate,
+  MeshPeer,
+  MeshProviderStatus,
+  MeshResponse,
+  MeshStatus,
+  NodeInventory,
+  SSHFingerprint,
+  SSHFingerprintResponse,
+  TOTPSetupResponse,
+  Unit,
+};
+
+export class ApiError extends Error {
+  status: number;
+  totpRequired?: boolean;
+
+  constructor(message: string, status: number, totpRequired?: boolean) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    if (totpRequired !== undefined) {
+      this.totpRequired = totpRequired;
+    }
+  }
+}
 
 export type ApiContextValue = {
   auth: AuthState;
@@ -15,10 +68,12 @@ export function useApiContext() {
   return ctx;
 }
 
+type AuthSetter = React.Dispatch<React.SetStateAction<AuthState>>;
+
 export async function request<T>(
   path: string,
   opts: RequestInit = {},
-  setAuth?: React.Dispatch<React.SetStateAction<AuthState>>,
+  setAuth?: AuthSetter,
 ): Promise<{ status: number; body: T }> {
   const headers = new Headers(opts.headers);
   if (!headers.has("X-Rookery-Request")) {
@@ -33,15 +88,136 @@ export async function request<T>(
     headers.set("Content-Type", "application/json");
   }
   const res = await fetch(path, { ...opts, headers });
-  if (res.status === 401 && path !== "/api/login") {
+  const isCredentialCheck =
+    path === "/api/login" ||
+    path === "/api/me/totp/enable" ||
+    path === "/api/me/totp/disable";
+  if (res.status === 401 && !isCredentialCheck) {
     setAuth?.((a) => ({ ...a, authenticated: false }));
     throw new Error("authentication required");
   }
-  const body = (await res.json().catch(() => ({}))) as T & { error?: string };
+  const body = (await res.json().catch(() => ({}))) as T & { error?: string; totpRequired?: boolean };
+  if (res.status === 401 && path !== "/api/login" && body.error === "authentication required") {
+    setAuth?.((a) => ({ ...a, authenticated: false }));
+    throw new Error("authentication required");
+  }
   if (!res.ok && res.status !== 422) {
-    throw new Error(body.error || `${res.status} ${res.statusText}`);
+    throw new ApiError(body.error || `${res.status} ${res.statusText}`, res.status, body.totpRequired);
   }
   return { status: res.status, body };
+}
+
+export type LoginResult =
+  | { ok: true; username?: string; role?: string; onboarding?: boolean }
+  | { ok: false; error: string; totpRequired?: boolean };
+
+export async function login(username: string, password: string, totp?: string): Promise<LoginResult> {
+  const payload: { username: string; password: string; totp?: string } = { username, password };
+  const cleanTotp = totp?.trim();
+  if (cleanTotp) {
+    payload.totp = cleanTotp;
+  }
+  try {
+    const { body } = await request<{ authenticated?: boolean; username?: string; role?: string; onboarding?: boolean }>(
+      "/api/login",
+      { method: "POST", body: JSON.stringify(payload) },
+    );
+    return { ok: true, username: body.username, role: body.role, onboarding: body.onboarding };
+  } catch (e) {
+    if (e instanceof ApiError) {
+      return { ok: false, error: e.message, totpRequired: !!e.totpRequired };
+    }
+    return { ok: false, error: (e as Error).message || "login failed" };
+  }
+}
+
+export async function getMesh(setAuth?: AuthSetter): Promise<MeshResponse> {
+  const { body } = await request<MeshResponse>("/api/mesh", {}, setAuth);
+  return body;
+}
+
+export async function saveMeshConfig(
+  body: MeshConfigUpdate,
+  setAuth?: AuthSetter,
+): Promise<{ config: MeshConfigSummary }> {
+  const resp = await request<{ config: MeshConfigSummary }>(
+    "/api/mesh/config",
+    { method: "PUT", body: JSON.stringify(body) },
+    setAuth,
+  );
+  return resp.body;
+}
+
+export async function scanSSHFingerprint(target: string, setAuth?: AuthSetter): Promise<SSHFingerprintResponse> {
+  const { body } = await request<SSHFingerprintResponse>(
+    "/api/nodes/ssh-fingerprint",
+    { method: "POST", body: JSON.stringify({ target }) },
+    setAuth,
+  );
+  return body;
+}
+
+export async function addNode(body: AddNodePayload, setAuth?: AuthSetter): Promise<{ nodes: ManagedNode[] }> {
+  const resp = await request<{ nodes: ManagedNode[] }>(
+    "/api/nodes",
+    { method: "POST", body: JSON.stringify(body) },
+    setAuth,
+  );
+  return resp.body;
+}
+
+export async function refreshNode(id: string, setAuth?: AuthSetter): Promise<{ nodes: ManagedNode[] }> {
+  const resp = await request<{ nodes: ManagedNode[] }>(
+    `/api/nodes/${encodeURIComponent(id)}/refresh`,
+    { method: "POST", body: "{}" },
+    setAuth,
+  );
+  return resp.body;
+}
+
+export async function setupTOTP(setAuth?: AuthSetter): Promise<TOTPSetupResponse> {
+  const { body } = await request<TOTPSetupResponse>("/api/me/totp/setup", { method: "POST", body: "{}" }, setAuth);
+  return body;
+}
+
+export async function enableTOTP(code: string, setAuth?: AuthSetter): Promise<{ enabled: boolean }> {
+  const { body } = await request<{ enabled: boolean }>(
+    "/api/me/totp/enable",
+    { method: "POST", body: JSON.stringify({ code }) },
+    setAuth,
+  );
+  return body;
+}
+
+export async function disableTOTP(
+  password: string,
+  code: string,
+  setAuth?: AuthSetter,
+): Promise<{ enabled: boolean }> {
+  const { body } = await request<{ enabled: boolean }>(
+    "/api/me/totp/disable",
+    { method: "POST", body: JSON.stringify({ password, code }) },
+    setAuth,
+  );
+  return body;
+}
+
+export async function createToken(
+  name: string,
+  role: string,
+  expiresAt?: string,
+  nodes?: string[],
+  setAuth?: AuthSetter,
+): Promise<{ token?: string; name: string; role: string; nodes?: string[] }> {
+  const payload: { name: string; role: string; expiresAt?: string; nodes?: string[] } = { name, role };
+  if (expiresAt) payload.expiresAt = expiresAt;
+  if (nodes && nodes.length > 0) payload.nodes = nodes;
+  const { body } = await request<{ token?: string; name: string; role: string; nodes?: string[] }>(
+    "/api/tokens",
+    { method: "POST", body: JSON.stringify(payload) },
+    setAuth,
+  );
+  return body;
 }
 
 export function useApi() {

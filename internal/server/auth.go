@@ -31,10 +31,11 @@ const (
 	maxAuthBodyBytes  = 64 << 10
 )
 
-// session is one logged-in browser.
+// session is one logged-in browser or API token principal.
 type session struct {
 	user   string
 	role   string
+	nodes  []string // non-empty restricts API token access to listed node IDs
 	expiry time.Time
 }
 
@@ -355,7 +356,7 @@ func (s *Server) session(r *http.Request) (*session, bool) {
 			}
 		}
 		_ = appdb.TouchAPIToken(s.users.DB(), tok.IDHash)
-		return &session{user: "token:" + tok.Name, role: tok.Role, expiry: time.Now().Add(s.sess.ttl)}, true
+		return &session{user: "token:" + tok.Name, role: tok.Role, nodes: tok.Nodes, expiry: time.Now().Add(s.sess.ttl)}, true
 	}
 	c, err := r.Cookie(sessionCookie)
 	if err != nil {
@@ -371,6 +372,44 @@ func (s *Server) session(r *http.Request) (*session, bool) {
 		}
 	}
 	return sess, true
+}
+
+// tokenAllowsRequest enforces optional per-node restrictions configured on an
+// API bearer token. Unrestricted tokens and interactive sessions always pass.
+func (s *Server) tokenAllowsRequest(sess *session, r *http.Request) bool {
+	if sess == nil || len(sess.nodes) == 0 {
+		return true
+	}
+	allowed := map[string]bool{}
+	for _, n := range sess.nodes {
+		allowed[n] = true
+	}
+	// Node-scoped tokens cannot mutate global server/user/token/backup/mesh settings.
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		for _, restricted := range []string{"/api/users", "/api/tokens", "/api/settings", "/api/restore", "/api/mesh", "/api/nodes", "/api/policies/waivers"} {
+			if strings.HasPrefix(r.URL.Path, restricted) {
+				return false
+			}
+		}
+	}
+	if nodeQ := strings.TrimSpace(r.URL.Query().Get("node")); nodeQ != "" && !allowed[nodeQ] {
+		return false
+	}
+	if scopeQ := strings.TrimSpace(r.URL.Query().Get("scope")); scopeQ != "" {
+		if area, ok := s.area(scopeQ); ok && !allowed[areaNodeID(area)] {
+			return false
+		}
+	}
+	// Check /api/units/{scope}/... path prefix.
+	if strings.HasPrefix(r.URL.Path, "/api/units/") {
+		rest := strings.TrimPrefix(r.URL.Path, "/api/units/")
+		if scopeSeg, _, ok := strings.Cut(rest, "/"); ok && scopeSeg != "" && scopeSeg != "bulk-action" {
+			if area, found := s.area(scopeSeg); found && !allowed[areaNodeID(area)] {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func (s *Server) authenticated(r *http.Request) bool {
@@ -508,6 +547,10 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 		resp["username"] = sess.user
 		resp["role"] = sess.role
 		resp["email"] = email
+		resp["totpEnabled"] = s.userTOTPEnabled(sess.user)
+		if len(sess.nodes) > 0 {
+			resp["nodes"] = sess.nodes
+		}
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -562,6 +605,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
+		TOTP     string `json:"totp"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		httpError(w, http.StatusBadRequest, "invalid JSON body")
@@ -589,6 +633,27 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(300 * time.Millisecond) // slow down brute force
 		httpError(w, http.StatusUnauthorized, "wrong username or password")
 		return
+	}
+	if s.users != nil {
+		if row, hasTOTP, err := appdb.GetUserTOTP(s.users.DB(), user); err == nil && hasTOTP && row.Enabled {
+			if strings.TrimSpace(req.TOTP) == "" {
+				writeJSON(w, http.StatusUnauthorized, map[string]any{
+					"error":        "two-factor authentication code required",
+					"totpRequired": true,
+				})
+				return
+			}
+			if !verifyTOTP(row.SecretB32, req.TOTP, time.Now()) {
+				s.loginLimiter.recordFailure(ip)
+				s.auditAs(user, "auth.login.totp_failed", user, map[string]any{"ip": ip})
+				time.Sleep(300 * time.Millisecond)
+				writeJSON(w, http.StatusUnauthorized, map[string]any{
+					"error":        "invalid two-factor authentication code",
+					"totpRequired": true,
+				})
+				return
+			}
+		}
 	}
 	s.loginLimiter.reset(ip)
 	s.setSessionCookie(w, r, s.sess.create(user, role))

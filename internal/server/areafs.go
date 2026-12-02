@@ -54,7 +54,21 @@ func verifyLocalUserPath(area Area, target string) error {
 			return err
 		}
 		if fi.Mode()&fs.ModeSymlink != 0 {
-			return fmt.Errorf("refusing symlink in user scope: %s", cur)
+			// Allow symlinked subdirectories only when the resolved target is
+			// a directory owned by the same user (supports git-backed Quadlet
+			// subdirectory layouts while preventing cross-user/root escapes).
+			resolved, err := filepath.EvalSymlinks(cur)
+			if err != nil {
+				return fmt.Errorf("refusing symlink in user scope: %s", cur)
+			}
+			tfi, err := os.Stat(resolved)
+			if err != nil || !tfi.IsDir() {
+				return fmt.Errorf("refusing symlink in user scope: %s", cur)
+			}
+			if st, ok := tfi.Sys().(*syscall.Stat_t); !ok || int(st.Uid) != wantUID {
+				return fmt.Errorf("refusing symlink owned by different user: %s", cur)
+			}
+			continue
 		}
 		if st, ok := fi.Sys().(*syscall.Stat_t); ok && int(st.Uid) != wantUID {
 			return fmt.Errorf("unexpected owner on %s", cur)
@@ -154,12 +168,20 @@ type discovered struct {
 // the first directory containing a name wins.
 func discoverArea(ctx context.Context, area Area) ([]discovered, error) {
 	if !area.Remote() {
+		requiredUID := -1
+		if area.LocalRootless() && os.Geteuid() == 0 && area.Scope.User != "" {
+			if u, err := user.Lookup(area.Scope.User); err == nil {
+				if parsed, err := strconv.Atoi(u.Uid); err == nil {
+					requiredUID = parsed
+				}
+			}
+		}
 		for _, dir := range area.Dirs {
 			if err := verifyLocalUserPath(area, dir); err != nil {
 				return nil, err
 			}
 		}
-		units, err := quadlet.Discover(area.Dirs)
+		units, err := quadlet.DiscoverOwned(area.Dirs, requiredUID)
 		if err != nil {
 			return nil, err
 		}

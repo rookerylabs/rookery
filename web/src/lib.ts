@@ -11,6 +11,19 @@ export interface AuthState {
   role: string;
   oidc: { enabled?: boolean; name?: string } | null;
   passwordLogin: boolean;
+  totpEnabled?: boolean;
+  nodes?: string[];
+}
+
+export type AuthStatus = AuthState;
+
+export interface APIToken {
+  name: string;
+  role: string;
+  nodes?: string[];
+  expiresAt?: string;
+  lastUsedAt?: string;
+  createdAt?: string;
 }
 
 export interface Unit {
@@ -22,6 +35,8 @@ export interface Unit {
   kind: string;
   description?: string;
   image?: string;
+  subdir?: string;
+  autoUpdate?: string;
   active?: string;
   sub?: string;
   load?: string;
@@ -86,9 +101,107 @@ export interface LicenseStatus {
   message: string;
 }
 
+export interface MeshStatus {
+  provider: string;
+  connected: boolean;
+  selfIp?: string;
+  selfName?: string;
+  controlUrl?: string;
+  networkId?: string;
+  peers: number;
+}
+
+export interface MeshProviderStatus {
+  provider: string;
+  source: string;
+  connected: boolean;
+  selfIp?: string;
+  selfName?: string;
+  controlUrl?: string;
+  networkId?: string;
+  peerCount: number;
+  error?: string;
+}
+
+export interface MeshPeer {
+  id: string;
+  name: string;
+  hostname?: string;
+  dnsName?: string;
+  ip: string;
+  ips?: string[];
+  provider: string;
+  source: string;
+  os?: string;
+  online: boolean;
+  lastSeen?: string;
+  tags?: string[];
+  self?: boolean;
+  managed?: boolean;
+  managedNodeId?: string;
+}
+
+export interface MeshProviderConfigSummary {
+  url: string;
+  configured: boolean;
+  hasApiKey: boolean;
+  locked: boolean;
+  networkId?: string;
+}
+
+export interface MeshConfigSummary {
+  headscale: MeshProviderConfigSummary;
+  netbird: MeshProviderConfigSummary;
+  zerotier: MeshProviderConfigSummary;
+}
+
+export interface MeshResponse {
+  providers: MeshProviderStatus[];
+  peers: MeshPeer[];
+  config: MeshConfigSummary;
+}
+
+export interface MeshConfigUpdate {
+  headscale?: { url: string; apiKey?: string; clearApiKey?: boolean };
+  netbird?: { url: string; apiKey?: string; clearApiKey?: boolean };
+  zerotier?: { url: string; networkId: string; apiKey?: string; clearApiKey?: boolean };
+}
+
+export interface SSHFingerprint {
+  keyType: string;
+  fingerprint: string;
+  keyLine: string;
+}
+
+export interface SSHFingerprintResponse {
+  host: string;
+  fingerprints: SSHFingerprint[];
+}
+
+export interface AddNodePayload {
+  kind?: "ssh" | "agent";
+  id: string;
+  target?: string;
+  url?: string;
+  token?: string;
+  caPem?: string;
+  acceptHostKey?: string;
+}
+
+export interface TOTPSetupResponse {
+  secret: string;
+  otpauthUri: string;
+}
+
 export interface ManagedNode {
   id: string;
+  kind?: "local" | "ssh" | "agent";
   address?: string;
+  agentUrl?: string;
+  agentVersion?: string;
+  lastSeen?: string;
+  runtime?: boolean;
+  mesh?: MeshStatus[];
   local: boolean;
   scopes: Array<{ label: string; user?: string; system: boolean; kind?: "rootful" | "rootless" }>;
   labels?: string[];
@@ -104,6 +217,8 @@ export interface ManagedNode {
   color?: string;
   displayName?: string;
 }
+
+export type NodeInventory = ManagedNode;
 
 export interface NodeCounts {
   units: number;
@@ -328,4 +443,46 @@ export function insertIntoSection(text: string, section: string, lines: string[]
   const nl = text.indexOf("\n", idx + marker.length);
   const pos = nl < 0 ? text.length : nl + 1;
   return text.slice(0, pos) + lines.join("\n") + "\n" + text.slice(pos);
+}
+
+export function sanitizeNodeId(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .replace(/[^A-Za-z0-9._-]+/g, "-")
+    .replace(/^[^A-Za-z0-9]+/, "")
+    .replace(/-+$/, "");
+  return cleaned.slice(0, 64);
+}
+
+export function formatAgentUrlFromIP(ip: string, port = 7666): string {
+  const trimmed = ip.trim();
+  if (!trimmed) return "";
+  const host = trimmed.includes(":") && !trimmed.startsWith("[") ? `[${trimmed}]` : trimmed;
+  return `https://${host}:${port}`;
+}
+
+export function parseNodeList(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of raw.split(",")) {
+    const id = part.trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  return out;
+}
+
+export function signatureStatusMeta(status?: string): { label: string; tone: "ok" | "warn" } | null {
+  if (!status) return null;
+  switch (status) {
+    case "verified":
+      return { label: "Signature verified", tone: "ok" };
+    case "unsigned":
+      return { label: "Unsigned archive", tone: "warn" };
+    case "different_instance":
+      return { label: "Signed by another instance", tone: "warn" };
+    default:
+      return { label: `Signature ${status.replace(/_/g, " ")}`, tone: "warn" };
+  }
 }

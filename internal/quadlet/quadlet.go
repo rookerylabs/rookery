@@ -42,9 +42,10 @@ func KindFromName(name string) Kind {
 
 // UnitFile is a Quadlet unit file found on disk.
 type UnitFile struct {
-	Name string // file name, e.g. "jellyfin.container"
-	Kind Kind
-	Path string // absolute path on disk
+	Name   string // file name, e.g. "jellyfin.container"
+	Kind   Kind
+	Path   string // absolute path on disk
+	Subdir string // relative subdirectory under the Quadlet root (empty if top-level)
 }
 
 // ServiceName maps a Quadlet file name to the systemd service unit the

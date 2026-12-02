@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -27,6 +28,7 @@ import (
 	"github.com/rookerylabs/rookery/internal/alert"
 	"github.com/rookerylabs/rookery/internal/appdb"
 	"github.com/rookerylabs/rookery/internal/gitstore"
+	"github.com/rookerylabs/rookery/internal/mesh"
 	"github.com/rookerylabs/rookery/internal/oidc"
 	"github.com/rookerylabs/rookery/internal/podman"
 	"github.com/rookerylabs/rookery/internal/quadlet"
@@ -50,9 +52,33 @@ func main() {
 	remotes := flag.String("remotes", envOr("ROOKERY_REMOTES", ""),
 		`comma-separated remote hosts to manage over ssh, as alias=user@host (e.g. "nas=root@nas.local,media=deploy@media.lan")`)
 	agents := flag.String("agents", envOr("ROOKERY_AGENTS", ""),
-		`comma-separated rookery-agents to manage, as alias=url (e.g. "pi=http://10.87.0.5:7666"); the agent serves every scope on its host`)
+		`comma-separated rookery-agents to manage, as alias=url (e.g. "pi=https://10.87.0.5:7666"); the agent serves every scope on its host`)
 	agentToken := flag.String("agent-token", envOr("ROOKERY_AGENT_TOKEN", ""),
 		"shared bearer token presented to rookery-agents")
+	agentCA := flag.String("agent-ca", envOr("ROOKERY_AGENT_CA", ""),
+		"path to custom CA PEM bundle for verifying rookery-agent TLS certificates")
+	agentCert := flag.String("agent-cert", envOr("ROOKERY_AGENT_CERT", ""),
+		"path to client certificate PEM file for mTLS with rookery-agent")
+	agentKey := flag.String("agent-key", envOr("ROOKERY_AGENT_KEY", ""),
+		"path to client private key PEM file for mTLS with rookery-agent")
+	tlsCert := flag.String("tls-cert", envOr("ROOKERY_TLS_CERT", ""),
+		"path to TLS certificate PEM file to enable native HTTPS on Rookery")
+	tlsKey := flag.String("tls-key", envOr("ROOKERY_TLS_KEY", ""),
+		"path to TLS private key PEM file to enable native HTTPS on Rookery")
+	headscaleURL := flag.String("headscale-url", envOr("ROOKERY_HEADSCALE_URL", ""),
+		"Headscale server URL for mesh peer discovery")
+	headscaleAPIKey := flag.String("headscale-api-key", envOr("ROOKERY_HEADSCALE_API_KEY", ""),
+		"Headscale API key for mesh peer discovery")
+	netbirdURL := flag.String("netbird-url", envOr("ROOKERY_NETBIRD_URL", ""),
+		"NetBird management API URL (default https://api.netbird.io)")
+	netbirdAPIKey := flag.String("netbird-api-key", envOr("ROOKERY_NETBIRD_API_KEY", ""),
+		"NetBird personal access token for mesh peer discovery")
+	zerotierURL := flag.String("zerotier-url", envOr("ROOKERY_ZEROTIER_URL", ""),
+		"ZeroTier Central or controller API URL (default https://api.zerotier.com)")
+	zerotierAPIKey := flag.String("zerotier-api-key", envOr("ROOKERY_ZEROTIER_API_KEY", ""),
+		"ZeroTier API token for mesh peer discovery")
+	zerotierNetworkID := flag.String("zerotier-network-id", envOr("ROOKERY_ZEROTIER_NETWORK_ID", ""),
+		"ZeroTier network ID for mesh peer discovery")
 	alerts := flag.String("alerts", envOr("ROOKERY_ALERTS", ""),
 		`comma-separated failure-alert destinations: ntfy://host/topic, telegram://BOT_TOKEN@CHAT_ID, or an http(s) webhook URL`)
 	alertInterval := flag.Duration("alert-interval", envDurationOr("ROOKERY_ALERT_INTERVAL", 30*time.Second),
@@ -95,6 +121,30 @@ func main() {
 	_ = os.Unsetenv("ROOKERY_PASSWORD")
 	_ = os.Unsetenv("ROOKERY_AGENT_TOKEN")
 	_ = os.Unsetenv("ROOKERY_OIDC_CLIENT_SECRET")
+	_ = os.Unsetenv("ROOKERY_HEADSCALE_API_KEY")
+	_ = os.Unsetenv("ROOKERY_NETBIRD_API_KEY")
+	_ = os.Unsetenv("ROOKERY_ZEROTIER_API_KEY")
+
+	if (*tlsCert != "") != (*tlsKey != "") {
+		log.Fatal("-tls-cert and -tls-key must both be set")
+	}
+	if (*agentCert != "") != (*agentKey != "") {
+		log.Fatal("-agent-cert and -agent-key must both be set")
+	}
+	agentTLS := agent.TLSOptions{
+		CAFile:   *agentCA,
+		CertFile: *agentCert,
+		KeyFile:  *agentKey,
+	}
+	meshCfg := mesh.Config{
+		HeadscaleURL:      *headscaleURL,
+		HeadscaleAPIKey:   *headscaleAPIKey,
+		NetBirdURL:        *netbirdURL,
+		NetBirdAPIKey:     *netbirdAPIKey,
+		ZeroTierURL:       *zerotierURL,
+		ZeroTierAPIKey:    *zerotierAPIKey,
+		ZeroTierNetworkID: *zerotierNetworkID,
+	}
 	effectiveDataDir := resolveDataDir(*dataDir)
 	accounts, err := userstore.Open(filepath.Join(effectiveDataDir, "users.json"))
 	if err != nil {
@@ -167,12 +217,16 @@ func main() {
 	if created, generated, bootstrapPassword, err := bootstrapInitialAdmin(accounts, password, *disablePasswordLogin); err != nil {
 		log.Fatal(err)
 	} else if created {
+		bootScheme := "http"
+		if *tlsCert != "" {
+			bootScheme = "https"
+		}
 		if generated {
 			log.Printf("created initial admin account: username admin, temporary password %q", bootstrapPassword)
-			log.Printf("sign in at http://%s and change the email/password before using Rookery", *listen)
+			log.Printf("sign in at %s://%s and change the email/password before using Rookery", bootScheme, *listen)
 		} else {
 			log.Printf("created initial admin account from configured password: username admin")
-			log.Printf("sign in at http://%s and set the admin email before using Rookery", *listen)
+			log.Printf("sign in at %s://%s and set the admin email before using Rookery", bootScheme, *listen)
 		}
 		password = ""
 	}
@@ -186,7 +240,7 @@ func main() {
 		log.Fatal(err)
 	}
 	areas = append(areas, remoteAreasList...)
-	agentAreasList, pendingAgents, err := agentAreas(*agents, *agentToken)
+	agentAreasList, pendingAgents, err := agentAreas(*agents, *agentToken, agentTLS, accounts)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -205,6 +259,9 @@ func main() {
 		OIDC:                 oidcClient,
 		SessionTTL:           *sessionTTL,
 		ShareTTL:             *shareTTL,
+		AgentTLS:             agentTLS,
+		DefaultAgentToken:    *agentToken,
+		MeshConfig:           meshCfg,
 		Settings:             buildSettings(effectiveDataDir, accounts.Path(), *listen, *users, *remotes, *alerts, *gitFlag, *sessionTTL, *disablePasswordLogin, *oidcIssuer, *oidcClientID, *oidcRedirectURL, *oidcName, *oidcAdmins, *oidcAdminGroups, *oidcDefaultRole, flagSet, dbApplied),
 	})
 
@@ -235,20 +292,31 @@ func main() {
 	for i, a := range areas {
 		labels[i] = a.Label
 	}
-	log.Printf("rookery %s listening on http://%s (scopes: %s)", version, *listen, strings.Join(labels, ", "))
-	if !isLoopback(*listen) {
-		log.Printf("WARNING: %s is not loopback and Rookery speaks plain HTTP — put a TLS reverse proxy in front before exposing it", *listen)
+	scheme := "http"
+	var tlsCfg *tls.Config
+	if *tlsCert != "" {
+		scheme = "https"
+		tlsCfg = &tls.Config{MinVersion: tls.VersionTLS12}
+	}
+	log.Printf("rookery %s listening on %s://%s (scopes: %s)", version, scheme, *listen, strings.Join(labels, ", "))
+	if tlsCfg == nil && !isLoopback(*listen) {
+		log.Printf("WARNING: %s is not loopback and Rookery speaks plain HTTP — configure -tls-cert/-tls-key or put a TLS reverse proxy in front before exposing it", *listen)
 	}
 	httpSrv := &http.Server{
 		Addr:              *listen,
 		Handler:           srv,
+		TLSConfig:         tlsCfg,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    1 << 20,
 	}
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- httpSrv.ListenAndServe()
+		if tlsCfg != nil {
+			errCh <- httpSrv.ListenAndServeTLS(*tlsCert, *tlsKey)
+		} else {
+			errCh <- httpSrv.ListenAndServe()
+		}
 	}()
 	select {
 	case err := <-errCh:
@@ -584,9 +652,37 @@ type pendingAgent struct {
 // or key to arrange. Unreachable agents are returned as pending instead of
 // dropped: a slow or rebooting host must not disappear from the fleet until
 // the next control-plane restart.
-func agentAreas(spec, token string) ([]server.Area, []pendingAgent, error) {
+func agentAreas(spec, token string, defaultTLS agent.TLSOptions, accounts *userstore.Store) ([]server.Area, []pendingAgent, error) {
 	var areas []server.Area
 	var pending []pendingAgent
+	seenAlias := map[string]bool{}
+
+	registerAgent := func(alias, rawURL, tok string, tlsOpts agent.TLSOptions) error {
+		if tok == "" {
+			return fmt.Errorf("-agents: %s needs a token (set -agent-token or ROOKERY_AGENT_TOKEN)", alias)
+		}
+		if u, err := url.Parse(rawURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return fmt.Errorf("-agents: %s has invalid URL %q", alias, rawURL)
+		} else if u.Scheme == "http" && !isLoopback(u.Host) {
+			log.Printf("WARNING: agent %s (%s) uses plaintext HTTP over a non-loopback address — bearer token will travel unencrypted unless on a private tunnel (WireGuard/Tailscale/NetBird/ZeroTier)", alias, rawURL)
+		}
+		cli, err := agent.NewWithTLS(rawURL, tok, tlsOpts)
+		if err != nil {
+			return fmt.Errorf("-agents: %s TLS config: %w", alias, err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		info, err := cli.Scopes(ctx)
+		cancel()
+		if err != nil {
+			log.Printf("WARNING: agent %s (%s) unreachable, will keep retrying: %v", alias, rawURL, err)
+			pending = append(pending, pendingAgent{alias: alias, url: rawURL, cli: cli})
+			return nil
+		}
+		areas = append(areas, areasForAgent(alias, cli, info)...)
+		log.Printf("agent %s: %s (%d scopes: %s)", alias, rawURL, len(info.Scopes), scopeLabels(info.Scopes))
+		return nil
+	}
+
 	for _, entry := range strings.Split(spec, ",") {
 		entry = strings.TrimSpace(entry)
 		if entry == "" {
@@ -596,25 +692,31 @@ func agentAreas(spec, token string) ([]server.Area, []pendingAgent, error) {
 		if !ok || alias == "" || rawURL == "" {
 			return nil, nil, fmt.Errorf("-agents: entry %q must be alias=url", entry)
 		}
-		if token == "" {
-			return nil, nil, fmt.Errorf("-agents: %s needs a token (set -agent-token or ROOKERY_AGENT_TOKEN)", alias)
+		seenAlias[alias] = true
+		if err := registerAgent(alias, rawURL, token, defaultTLS); err != nil {
+			return nil, nil, err
 		}
-		if u, err := url.Parse(rawURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			return nil, nil, fmt.Errorf("-agents: %s has invalid URL %q", alias, rawURL)
-		} else if u.Scheme == "http" && !isLoopback(u.Host) {
-			log.Printf("WARNING: agent %s (%s) uses plaintext HTTP over a non-loopback address — bearer token will travel unencrypted unless on a private tunnel (WireGuard/Tailscale)", alias, rawURL)
+	}
+	if accounts != nil && accounts.DB() != nil {
+		if dbAgents, err := appdb.ListAgentNodes(accounts.DB()); err == nil {
+			for _, da := range dbAgents {
+				if seenAlias[da.Alias] {
+					continue
+				}
+				seenAlias[da.Alias] = true
+				tok := da.Token
+				if tok == "" {
+					tok = token
+				}
+				tlsOpts := defaultTLS
+				if da.CAPEM != "" {
+					tlsOpts.CAPEM = da.CAPEM
+				}
+				if err := registerAgent(da.Alias, da.URL, tok, tlsOpts); err != nil {
+					log.Printf("WARNING: skipping DB agent %s: %v", da.Alias, err)
+				}
+			}
 		}
-		cli := agent.New(rawURL, token)
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		info, err := cli.Scopes(ctx)
-		cancel()
-		if err != nil {
-			log.Printf("WARNING: agent %s (%s) unreachable, will keep retrying: %v", alias, rawURL, err)
-			pending = append(pending, pendingAgent{alias: alias, url: rawURL, cli: cli})
-			continue
-		}
-		areas = append(areas, areasForAgent(alias, cli, info)...)
-		log.Printf("agent %s: %s (%d scopes: %s)", alias, rawURL, len(info.Scopes), scopeLabels(info.Scopes))
 	}
 	return areas, pending, nil
 }

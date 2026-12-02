@@ -48,6 +48,7 @@ func agentUnitJSON(area Area, u papi.Unit) unitJSON {
 		ScopeUser: area.Scope.User,
 		Service:   u.Service,
 		Path:      u.Path,
+		Subdir:    u.Subdir,
 		Node:      areaNodeID(area),
 		Load:      "unknown",
 	}
@@ -87,6 +88,7 @@ func enrichFromContent(uj *unitJSON, name string, data []byte) {
 	if f, err := quadlet.Parse(data); err == nil {
 		uj.Description, _ = f.Get("Unit", "Description")
 		uj.Image, _ = f.Get(sectionForKind(quadlet.KindFromName(name)), "Image")
+		uj.AutoUpdate, _ = f.Get("Container", "AutoUpdate")
 		uj.Pod, _ = f.Get("Container", "Pod")
 		uj.GPUs = quadlet.GPURefs(f)
 	}

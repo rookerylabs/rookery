@@ -3,8 +3,10 @@ package server
 import (
 	"archive/tar"
 	"compress/gzip"
+	"crypto/hmac"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -12,6 +14,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -27,6 +30,8 @@ const (
 
 var allowedRestoreColumns = map[string][]string{
 	"users":             {"username", "email", "role", "salt", "hash", "must_change_password", "must_set_email", "created_at", "updated_at"},
+	"user_totp":         {"username", "secret_b32", "enabled", "created_at", "enabled_at"},
+	"agent_nodes":       {"alias", "url", "token", "ca_pem", "created_at", "updated_at"},
 	"settings":          {"key", "value_json", "source", "updated_at"},
 	"setting_overrides": {"key", "value_json", "source", "locked", "updated_at"},
 	"node_metadata":     {"node_id", "labels_json", "color", "display_name", "updated_at"},
@@ -63,6 +68,47 @@ type backupManifest struct {
 	Nodes     []NodeInventory   `json:"nodes"`
 	Files     []string          `json:"files"`
 	SHA256    map[string]string `json:"sha256,omitempty"`
+	Signature string            `json:"signature,omitempty"`
+}
+
+func (s *Server) backupHMACKey() []byte {
+	if s.users != nil && s.users.DB() != nil {
+		if sec, err := appdb.GetOrCreateServerSecret(s.users.DB(), "backup_hmac"); err == nil && len(sec) >= 32 {
+			return sec
+		}
+	}
+	return s.shareSecret
+}
+
+func manifestSignature(key []byte, m backupManifest) string {
+	if len(key) < 32 {
+		return ""
+	}
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte("rookery-backup-v1\n"))
+	mac.Write([]byte(m.CreatedAt + "\n" + m.Version + "\n"))
+	files := append([]string(nil), m.Files...)
+	sort.Strings(files)
+	for _, f := range files {
+		mac.Write([]byte(f + "=" + m.SHA256[f] + "\n"))
+	}
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func (s *Server) verifyBackupSignature(m backupManifest) string {
+	if m.Signature == "" {
+		return "unsigned"
+	}
+	want := manifestSignature(s.backupHMACKey(), m)
+	if want == "" {
+		return "unverified"
+	}
+	gotBytes, err1 := hex.DecodeString(m.Signature)
+	wantBytes, err2 := hex.DecodeString(want)
+	if err1 == nil && err2 == nil && hmac.Equal(gotBytes, wantBytes) {
+		return "verified"
+	}
+	return "different_instance"
 }
 
 func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
@@ -86,6 +132,24 @@ func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	for _, area := range s.areasSnapshot() {
+		if area.ViaAgent() {
+			units, err := area.Agent.Units(r.Context(), area.AgentScope)
+			if err != nil {
+				continue
+			}
+			for _, u := range units {
+				data, err := area.Agent.UnitFile(r.Context(), area.AgentScope, u.Name)
+				if err != nil || data == nil {
+					continue
+				}
+				p := path.Join("quadlets", safePathPart(area.Label), u.Name)
+				if err := writeTarFile(tw, p, data, 0o644); err == nil {
+					manifest.Files = append(manifest.Files, p)
+					manifest.SHA256[p] = sha256Hex(data)
+				}
+			}
+			continue
+		}
 		found, err := discoverArea(r.Context(), area)
 		if err != nil {
 			continue
@@ -101,6 +165,7 @@ func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	manifest.Signature = manifestSignature(s.backupHMACKey(), manifest)
 	data, _ := json.MarshalIndent(manifest, "", "  ")
 	_ = writeTarFile(tw, "manifest.json", append(data, '\n'), 0o644)
 	s.audit(r, "backup.download", "backup", map[string]any{"files": len(manifest.Files)})
@@ -138,8 +203,9 @@ func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	sigStatus := s.verifyBackupSignature(manifest)
 	if dryRun {
-		writeJSON(w, http.StatusOK, map[string]any{"dryRun": true, "changes": changes})
+		writeJSON(w, http.StatusOK, map[string]any{"dryRun": true, "signatureStatus": sigStatus, "changes": changes})
 		return
 	}
 	if data, ok := files["rookery/rookery.db"]; ok && s.users != nil {
@@ -158,11 +224,19 @@ func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
 			httpError(w, http.StatusBadRequest, "backup references unknown scope "+parts[1])
 			return
 		}
-		if area.ViaAgent() {
-			httpError(w, http.StatusBadRequest, "restoring to agent scopes is not supported yet")
-			return
-		}
 		name := parts[2]
+		if area.ViaAgent() {
+			vr, err := area.Agent.Validate(r.Context(), area.AgentScope, name, data)
+			if err == nil && !vr.Valid {
+				httpError(w, http.StatusUnprocessableEntity, "restored "+name+" did not validate")
+				return
+			}
+			if err := area.Agent.WriteUnitFile(r.Context(), area.AgentScope, name, data); err != nil {
+				httpError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			continue
+		}
 		target := joinUnitPath(area, area.Dirs[0], name)
 		_, warnings, saved, err := s.applySave(r, area, name, target, string(data), false, "rookery: restore "+name)
 		if err != nil {
@@ -177,8 +251,9 @@ func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
 			s.audit(r, "restore.warning", area.Label+"/"+name, map[string]any{"warnings": warnings})
 		}
 	}
-	s.audit(r, "backup.restore", "backup", map[string]any{"files": len(files), "changes": len(changes)})
-	writeJSON(w, http.StatusOK, map[string]any{"restored": true, "changes": changes})
+	s.audit(r, "backup.restore", "backup", map[string]any{"files": len(files), "changes": len(changes), "signatureStatus": sigStatus})
+	s.broadcastEvent("units.changed", map[string]any{"action": "restore"})
+	writeJSON(w, http.StatusOK, map[string]any{"restored": true, "signatureStatus": sigStatus, "changes": changes})
 }
 
 func readBackupArchive(src io.Reader) (map[string][]byte, backupManifest, error) {
@@ -238,7 +313,10 @@ func readBackupArchive(src io.Reader) (map[string][]byte, backupManifest, error)
 		if !ok {
 			return nil, backupManifest{}, fmt.Errorf("manifest lists missing file %s", p)
 		}
-		if manifest.SHA256 != nil && manifest.SHA256[p] != "" && manifest.SHA256[p] != sha256Hex(data) {
+		if manifest.SHA256 == nil || manifest.SHA256[p] == "" {
+			return nil, backupManifest{}, fmt.Errorf("manifest missing sha256 checksum for %s", p)
+		}
+		if manifest.SHA256[p] != sha256Hex(data) {
 			return nil, backupManifest{}, fmt.Errorf("checksum mismatch for %s", p)
 		}
 	}
@@ -272,11 +350,18 @@ func (s *Server) restoreChanges(r *http.Request, files map[string][]byte, manife
 		if err := quadlet.CheckName(name); err != nil {
 			return nil, err
 		}
+		action := "add"
 		if area.ViaAgent() {
-			changes = append(changes, restorePreview{Path: p, Scope: area.Label, Name: name, Action: "unsupported"})
+			if cur, err := area.Agent.UnitFile(r.Context(), area.AgentScope, name); err == nil {
+				if string(cur) == string(data) {
+					action = "unchanged"
+				} else {
+					action = "overwrite"
+				}
+			}
+			changes = append(changes, restorePreview{Path: p, Scope: area.Label, Name: name, Action: action})
 			continue
 		}
-		action := "add"
 		target := joinUnitPath(area, area.Dirs[0], name)
 		if cur, err := areaReadFile(r.Context(), area, target); err == nil {
 			if string(cur) == string(data) {
@@ -332,7 +417,7 @@ func restoreAppDB(current *sql.DB, data []byte) error {
 		return err
 	}
 	defer src.Close()
-	tables := []string{"users", "settings", "setting_overrides", "node_metadata", "policy_waivers", "audit_events"}
+	tables := []string{"users", "user_totp", "agent_nodes", "settings", "setting_overrides", "node_metadata", "policy_waivers", "audit_events"}
 	tx, err := current.Begin()
 	if err != nil {
 		return err

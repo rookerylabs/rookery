@@ -64,6 +64,21 @@ func (s *Server) secretUsage(ctx context.Context) map[string][]string {
 }
 
 func (s *Server) handleListSecrets(w http.ResponseWriter, r *http.Request) {
+	if scope := r.URL.Query().Get("scope"); scope != "" {
+		if area, ok := s.area(scope); ok && area.ViaAgent() {
+			sec, err := area.Agent.ListSecrets(r.Context(), area.AgentScope)
+			if err != nil {
+				httpError(w, http.StatusBadGateway, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"scope":   area.Label,
+				"secrets": sec,
+				"usedBy":  map[string][]string{},
+			})
+			return
+		}
+	}
 	sp, ok := s.secretsClient(w)
 	if !ok {
 		return
@@ -80,13 +95,10 @@ func (s *Server) handleListSecrets(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreateSecret(w http.ResponseWriter, r *http.Request) {
-	sp, ok := s.secretsClient(w)
-	if !ok {
-		return
-	}
 	var req struct {
-		Name string `json:"name"`
-		Data string `json:"data"`
+		Scope string `json:"scope"`
+		Name  string `json:"name"`
+		Data  string `json:"data"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		httpError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
@@ -100,6 +112,25 @@ func (s *Server) handleCreateSecret(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "secret value must not be empty")
 		return
 	}
+	scope := req.Scope
+	if scope == "" {
+		scope = r.URL.Query().Get("scope")
+	}
+	if scope != "" {
+		if area, ok := s.area(scope); ok && area.ViaAgent() {
+			if err := area.Agent.CreateSecret(r.Context(), area.AgentScope, req.Name, req.Data); err != nil {
+				httpError(w, http.StatusBadGateway, err.Error())
+				return
+			}
+			s.audit(r, "secret.create", area.Label+"/"+req.Name, nil)
+			writeJSON(w, http.StatusOK, map[string]any{"created": req.Name, "scope": area.Label})
+			return
+		}
+	}
+	sp, ok := s.secretsClient(w)
+	if !ok {
+		return
+	}
 	if err := sp.CreateSecret(r.Context(), req.Name, []byte(req.Data)); err != nil {
 		httpError(w, http.StatusBadGateway, err.Error())
 		return
@@ -109,13 +140,24 @@ func (s *Server) handleCreateSecret(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteSecret(w http.ResponseWriter, r *http.Request) {
-	sp, ok := s.secretsClient(w)
-	if !ok {
-		return
-	}
 	name := r.PathValue("name")
 	if !secretNameRe.MatchString(name) {
 		httpError(w, http.StatusBadRequest, "invalid secret name")
+		return
+	}
+	if scope := r.URL.Query().Get("scope"); scope != "" {
+		if area, ok := s.area(scope); ok && area.ViaAgent() {
+			if err := area.Agent.DeleteSecret(r.Context(), area.AgentScope, name); err != nil {
+				httpError(w, http.StatusBadGateway, err.Error())
+				return
+			}
+			s.audit(r, "secret.delete", area.Label+"/"+name, nil)
+			writeJSON(w, http.StatusOK, map[string]any{"deleted": name, "scope": area.Label})
+			return
+		}
+	}
+	sp, ok := s.secretsClient(w)
+	if !ok {
 		return
 	}
 	if refs := s.secretUsage(r.Context())[name]; len(refs) > 0 {

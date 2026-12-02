@@ -5,7 +5,7 @@ GPUs from your browser, with unit files on disk as the single source of truth.
 
 [![CI](https://github.com/rookerylabs/rookery/actions/workflows/ci.yml/badge.svg)](https://github.com/rookerylabs/rookery/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-![Go](https://img.shields.io/badge/go-%E2%89%A51.25-00ADD8?logo=go)
+![Go](https://img.shields.io/badge/go-%E2%89%A51.26-00ADD8?logo=go)
 ![Runtime deps](https://img.shields.io/badge/runtime%20deps-systemd%20%7C%20podman-lightgrey)
 
 > A rookery is where a pod of seals gathers.
@@ -72,12 +72,24 @@ and UI-managed settings, in `rookery.db`.
   on the target beyond sshd and Podman. SSH nodes can also be added and
   removed at runtime from the Fleet page — no restart needed.
 - **Agent connector** — for hosts where persistent connectivity beats ssh,
-  `-agents pi=http://10.87.0.5:7666` (with a shared `-agent-token`) connects a
-  `rookery-agent` that serves *every* scope on its host — system plus each
-  rootless user — with full read/write parity: units, lifecycle, logs, live
-  stats, resources, host metrics, GPUs, and host-generator validation
-  (`POST /v1/units/{name}/validate` with read-only bind mounts of the
-  generator dirs). Quadlet files on the agent host remain the source of truth.
+  `-agents pi=https://10.87.0.5:7666` (or add/remove agents at runtime from the
+  Fleet UI with per-agent tokens and custom CA / mTLS support via `-agent-ca`,
+  `-agent-cert`, `-agent-key`) connects a `rookery-agent` that serves *every*
+  scope on its host — system plus each rootless user — with full read/write
+  parity: units (including recursive subdirectory Quadlet layouts), lifecycle,
+  logs, unit files, live stats, resources, image updates & pruning, Podman
+  secrets, backup/restore, host metrics, GPUs, and host-generator validation.
+- **Overlay Mesh Discovery (Headscale / Tailscale, NetBird, ZeroTier)** —
+  auto-detects local host overlay networks and integrates with self-hosted
+  Headscale, NetBird Management, and ZeroTier APIs so you can discover online
+  mesh peers and onboard them as Agent or SSH nodes in one click.
+- **PWA, QR Companion Pairing & Real-Time WebSocket Updates** — installable
+  Progressive Web App with static-only service worker, real-time `/api/ws` event
+  broadcasts, one-time SVG QR codes (`rookery://pair`) for scoped API tokens,
+  and a zero-backend WebAssembly Quadlet converter (`make wasm`).
+- **Two-Factor Authentication & Native TLS** — optional RFC 6238 TOTP 2FA for
+  local accounts, node-scoped API tokens, signed backup manifests, SSH host-key
+  fingerprint inspection/pinning, and native HTTPS via `-tls-cert`/`-tls-key`.
 - **Live resources** — the Networks, Volumes, and Images pages list the real
   podman objects in every scope's store (local rootful, local rootless, and
   agent hosts), each flagged managed (a Quadlet unit owns it) or unmanaged,
@@ -140,17 +152,23 @@ manage alice's rootless units).
 | Flag | Env | Default | Meaning |
 |---|---|---|---|
 | `-listen` | `ROOKERY_LISTEN` | `127.0.0.1:7665` | listen address ("ROOK" on a phone keypad) |
+| `-tls-cert` / `-tls-key` | `ROOKERY_TLS_CERT` / `ROOKERY_TLS_KEY` | — | enable native HTTPS (TLS 1.2+) directly on Rookery |
+| `-trust-proxy-headers` | `ROOKERY_TRUST_PROXY_HEADERS` | `false` | trust `X-Forwarded-Proto` / `X-Forwarded-Host` from non-loopback reverse proxies |
 | `-users` | `ROOKERY_USERS` | auto-discover | rootless users to manage (rootful only); `none` disables |
 | `-password-file` | `ROOKERY_PASSWORD_FILE` | — | legacy single-admin password (or `ROOKERY_PASSWORD`); the wizard is nicer |
 | `-disable-password-login` | `ROOKERY_DISABLE_PASSWORD_LOGIN` | `false` | disable local username/password login; requires OIDC |
 | `-data-dir` | `ROOKERY_DATA_DIR` | `/etc/rookery` (rootful) | where `rookery.db` lives |
-| `-session-ttl` | `ROOKERY_SESSION_TTL` | `24h` | idle timeout for login sessions (sliding) |
+| `-session-ttl` | `ROOKERY_SESSION_TTL` | `24h` | idle timeout for login sessions (sliding, persisted in `rookery.db`) |
 | `-share-ttl` | `ROOKERY_SHARE_TTL` | `168h` | lifetime of read-only share links |
 | `-audit-retention` | `ROOKERY_AUDIT_RETENTION` | `0` | prune audit events older than this on startup; `0` keeps everything |
 | `-git` | `ROOKERY_GIT=1` | auto-detect | track unit dirs in git: commit on save, history, rollback |
 | `-remotes` | `ROOKERY_REMOTES` | — | remote hosts over ssh, `alias=user@host,...`; `node.root=target,node.user=target` groups rootful/rootless targets under one fleet node |
-| `-agents` | `ROOKERY_AGENTS` | — | rookery-agents to manage, `alias=url,...` (e.g. `pi=http://10.87.0.5:7666`); one agent serves every scope on its host |
-| `-agent-token` | `ROOKERY_AGENT_TOKEN` | — | shared bearer token presented to rookery-agents |
+| `-agents` | `ROOKERY_AGENTS` | — | rookery-agents to manage, `alias=url,...` (e.g. `pi=https://10.87.0.5:7666`); runtime agent nodes can also be added from the Fleet UI |
+| `-agent-token` | `ROOKERY_AGENT_TOKEN` | — | default bearer token presented to rookery-agents (per-agent tokens supported via UI) |
+| `-agent-ca` / `-agent-cert` / `-agent-key` | `ROOKERY_AGENT_CA` / `ROOKERY_AGENT_CERT` / `ROOKERY_AGENT_KEY` | — | custom CA bundle and mTLS client cert/key for authenticating to `rookery-agent` |
+| `-headscale-url` / `-headscale-api-key` | `ROOKERY_HEADSCALE_URL` / `ROOKERY_HEADSCALE_API_KEY` | — | optional Headscale API for mesh peer discovery (also configurable in UI) |
+| `-netbird-url` / `-netbird-api-key` | `ROOKERY_NETBIRD_URL` / `ROOKERY_NETBIRD_API_KEY` | — | optional NetBird Management API for mesh peer discovery |
+| `-zerotier-url` / `-zerotier-api-key` / `-zerotier-network-id` | `ROOKERY_ZEROTIER_URL` / `ROOKERY_ZEROTIER_API_KEY` / `ROOKERY_ZEROTIER_NETWORK_ID` | — | optional ZeroTier API for mesh peer discovery |
 | `-alerts` | `ROOKERY_ALERTS` | — | failure alerts: `ntfy://host/topic`, `telegram://TOKEN@CHAT`, webhook URL |
 | `-alert-interval` | `ROOKERY_ALERT_INTERVAL` | `30s` | failure-alert polling interval |
 | `-alert-cooldown` | `ROOKERY_ALERT_COOLDOWN` | `0` | minimum time between repeated failure alerts for the same unit |
@@ -256,9 +274,12 @@ for the release process.
 
 ### Backup and recovery
 
-- Back up `ROOKERY_DATA_DIR` for accounts, password hashes, and UI-managed
-  settings. Login sessions are in-memory, and share links are stateless tokens
-  revoked by changing account credential material.
+- Back up `ROOKERY_DATA_DIR` for accounts, password hashes, TOTP secrets,
+  runtime agent definitions, and UI-managed settings. Login sessions are
+  persisted in `rookery.db` (stripped from backup archives), and share links are
+  stateless HMAC tokens signed with a per-instance secret and revoked on
+  credential changes. Backup archives carry required per-file SHA-256 checksums
+  and an HMAC manifest signature.
 - Back up the Quadlet directories separately. If `-git` is enabled, those
   directories are plain git repositories; Rookery's history is still usable
   with normal git commands.
@@ -267,12 +288,17 @@ for the release process.
 
 ### Known alpha limits
 
-- Rookery is intended to sit behind your own TLS/reverse-proxy layer when
-  exposed beyond localhost.
+- Rookery binds `127.0.0.1` by default; enable native TLS with
+  `-tls-cert`/`-tls-key` or place a TLS reverse proxy in front before exposing
+  it beyond localhost.
 - Remote hosts connect over ssh (target needs sshd, Podman, systemd, and
-  compatible permissions) or through the optional `rookery-agent` (bearer
-  token over HTTP; put it on a private network such as a tailnet).
-- SELinux bind-mount hints and podman secret management are local-host only.
+  compatible permissions; SSH host-key fingerprints can be inspected and pinned
+  from the Fleet UI) or through the optional `rookery-agent` (supports TLS 1.3
+  and mTLS via `-agent-ca`/`-agent-cert`/`-agent-key`, or private overlay meshes
+  like Headscale/Tailscale, NetBird, and ZeroTier).
+- SELinux bind-mount hints and local container import are local-host only
+  (Podman secrets, image updates, pruning, and backup/restore work on both local
+  and `rookery-agent` scopes).
 - Containerized Rookery depends on host namespace and socket mounts for full
   lifecycle control; missing mounts degrade specific features rather than
   changing the underlying Quadlet files.
@@ -372,9 +398,10 @@ make cross   # linux amd64 + arm64
 make e2e     # Playwright E2E: real binary, 390px mobile shell, live WS hello
 ```
 
-Go ≥ 1.25, Node.js 22 for the embedded web build. Status: **pre-alpha** —
-the PRD's v1 scope (lifecycle, importer, git, GPU, multi-host, update checks)
-is implemented and under active dogfooding.
+Go ≥ 1.26, Node.js 22 for the embedded web build. Status: **alpha** —
+the PRD's v1 scope plus real-time WebSocket broadcasts, PWA, QR companion
+pairing, mTLS multi-host agents, subdirectory Quadlets, TOTP 2FA, and
+Headscale/NetBird/ZeroTier mesh discovery are implemented and tested.
 
 ## Roadmap
 

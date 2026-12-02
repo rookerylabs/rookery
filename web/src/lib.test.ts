@@ -1,5 +1,18 @@
 import { describe, expect, it } from "vitest";
-import { diskPct, escapeCsvCell, fmtRate, insertIntoSection, lineDiff, sanitizeHexColor, stateClass, stateLabel } from "./lib";
+import {
+  diskPct,
+  escapeCsvCell,
+  fmtRate,
+  formatAgentUrlFromIP,
+  insertIntoSection,
+  lineDiff,
+  parseNodeList,
+  sanitizeHexColor,
+  sanitizeNodeId,
+  signatureStatusMeta,
+  stateClass,
+  stateLabel,
+} from "./lib";
 
 describe("state helpers", () => {
   it("classifies active states", () => {
@@ -92,5 +105,31 @@ describe("four-kind state parity", () => {
     }
     // not-found must never be running
     expect(stateClass({ scope: "system", name: "x.volume", kind: "volume", load: "not-found", active: "inactive", sub: "dead" })).not.toBe("running");
+  });
+});
+
+describe("v0.3.0 fleet and backup helpers", () => {
+  it("sanitizes mesh peer names into valid Rookery node IDs", () => {
+    expect(sanitizeNodeId("edge-01.tailnet")).toBe("edge-01.tailnet");
+    expect(sanitizeNodeId("  ---My NAS Box!  ")).toBe("My-NAS-Box");
+    expect(sanitizeNodeId("a".repeat(80)).length).toBe(64);
+  });
+
+  it("formats agent URLs for IPv4 and IPv6 mesh addresses", () => {
+    expect(formatAgentUrlFromIP("100.64.0.5")).toBe("https://100.64.0.5:7666");
+    expect(formatAgentUrlFromIP("fd7a:115c:a1e0::1")).toBe("https://[fd7a:115c:a1e0::1]:7666");
+    expect(formatAgentUrlFromIP("")).toBe("");
+  });
+
+  it("parses and deduplicates comma-separated node lists", () => {
+    expect(parseNodeList(" nas , edge-1, , nas ")).toEqual(["nas", "edge-1"]);
+    expect(parseNodeList("")).toEqual([]);
+  });
+
+  it("maps backup restore signature statuses to readable labels", () => {
+    expect(signatureStatusMeta("verified")).toEqual({ label: "Signature verified", tone: "ok" });
+    expect(signatureStatusMeta("unsigned")).toEqual({ label: "Unsigned archive", tone: "warn" });
+    expect(signatureStatusMeta("different_instance")).toEqual({ label: "Signed by another instance", tone: "warn" });
+    expect(signatureStatusMeta("")).toBeNull();
   });
 });

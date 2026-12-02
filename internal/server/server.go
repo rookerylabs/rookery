@@ -19,6 +19,7 @@ import (
 	"github.com/rookerylabs/rookery/internal/appdb"
 	"github.com/rookerylabs/rookery/internal/gitstore"
 	"github.com/rookerylabs/rookery/internal/gpu"
+	"github.com/rookerylabs/rookery/internal/mesh"
 	"github.com/rookerylabs/rookery/internal/oidc"
 	"github.com/rookerylabs/rookery/internal/podman"
 	"github.com/rookerylabs/rookery/internal/quadlet"
@@ -136,46 +137,52 @@ type Options struct {
 	// RemoteDigests / RemotePull / RemoteGPUs run the remote-host halves of
 	// update checks and GPU inventory; nil -> rhost over ssh. Injectable
 	// for tests.
-	RemoteDigests func(ctx context.Context, target string, userSession bool, image string) ([]string, error)
-	RemotePull    func(ctx context.Context, target string, userSession bool, image string) error
-	RemoteGPUs    func(ctx context.Context, target string) []gpu.Device
-	AlertTest     func(ctx context.Context) error
+	RemoteDigests     func(ctx context.Context, target string, userSession bool, image string) ([]string, error)
+	RemotePull        func(ctx context.Context, target string, userSession bool, image string) error
+	RemoteGPUs        func(ctx context.Context, target string) []gpu.Device
+	AlertTest         func(ctx context.Context) error
+	AgentTLS          agent.TLSOptions
+	DefaultAgentToken string
+	MeshConfig        mesh.Config
 }
 
 // Server routes API and UI requests.
 type Server struct {
-	areasMu       sync.RWMutex
-	areas         []Area
-	sysd          Systemd
-	validate      ValidateFunc
-	pod           Podman
-	resolve       func(ctx context.Context, image string) (string, error)
-	remoteDigests func(ctx context.Context, target string, userSession bool, image string) ([]string, error)
-	remotePull    func(ctx context.Context, target string, userSession bool, image string) error
-	remoteGPUs    func(ctx context.Context, target string) []gpu.Device
-	alertTest     func(ctx context.Context) error
-	version       string
-	password      string
-	users         *userstore.Store
-	noPassword    bool
-	trustProxy    bool
-	shareSecret   []byte
-	setupMu       sync.Mutex
-	loginLimiter  *authRateLimiter
-	crossOrigin   *http.CrossOriginProtection
-	wsConns       atomic.Int64
-	wsHub         *wsHub
-	oidc          *oidc.Client
-	oidcStates    *oidcStates
-	selinux       func() bool
-	gpus          func(ctx context.Context) []gpu.Device
-	sess          *sessions
-	shareTTL      time.Duration
-	settingsMu    sync.RWMutex
-	settings      []SettingGroup
-	mux           *http.ServeMux
-	userPodsMu    sync.Mutex
-	userPods      map[int]*podman.Client // lazy per-uid clients for local rootless scopes
+	areasMu           sync.RWMutex
+	areas             []Area
+	sysd              Systemd
+	validate          ValidateFunc
+	pod               Podman
+	resolve           func(ctx context.Context, image string) (string, error)
+	remoteDigests     func(ctx context.Context, target string, userSession bool, image string) ([]string, error)
+	remotePull        func(ctx context.Context, target string, userSession bool, image string) error
+	remoteGPUs        func(ctx context.Context, target string) []gpu.Device
+	alertTest         func(ctx context.Context) error
+	agentTLS          agent.TLSOptions
+	defaultAgentToken string
+	meshCfg           mesh.Config
+	version           string
+	password          string
+	users             *userstore.Store
+	noPassword        bool
+	trustProxy        bool
+	shareSecret       []byte
+	setupMu           sync.Mutex
+	loginLimiter      *authRateLimiter
+	crossOrigin       *http.CrossOriginProtection
+	wsConns           atomic.Int64
+	wsHub             *wsHub
+	oidc              *oidc.Client
+	oidcStates        *oidcStates
+	selinux           func() bool
+	gpus              func(ctx context.Context) []gpu.Device
+	sess              *sessions
+	shareTTL          time.Duration
+	settingsMu        sync.RWMutex
+	settings          []SettingGroup
+	mux               *http.ServeMux
+	userPodsMu        sync.Mutex
+	userPods          map[int]*podman.Client // lazy per-uid clients for local rootless scopes
 }
 
 // AddAreas registers areas discovered after startup (e.g. an agent that was
@@ -236,31 +243,34 @@ func (s *Server) localPod(area Area) resourcesAPI {
 // New builds the Server and its routes.
 func New(opts Options) *Server {
 	s := &Server{
-		areas:         opts.Areas,
-		sysd:          opts.Systemd,
-		validate:      opts.Validate,
-		pod:           opts.Podman,
-		version:       opts.Version,
-		password:      opts.Password,
-		users:         opts.Users,
-		noPassword:    opts.DisablePasswordLogin,
-		trustProxy:    opts.TrustProxyHeaders,
-		loginLimiter:  newAuthRateLimiter(30, 5*time.Minute),
-		crossOrigin:   http.NewCrossOriginProtection(),
-		wsHub:         newWSHub(),
-		oidc:          opts.OIDC,
-		oidcStates:    newOIDCStates(),
-		selinux:       opts.SELinux,
-		gpus:          opts.GPUs,
-		resolve:       opts.ResolveDigest,
-		remoteDigests: opts.RemoteDigests,
-		remotePull:    opts.RemotePull,
-		remoteGPUs:    opts.RemoteGPUs,
-		alertTest:     opts.AlertTest,
-		sess:          newSessions(opts.SessionTTL),
-		shareTTL:      opts.ShareTTL,
-		settings:      opts.Settings,
-		mux:           http.NewServeMux(),
+		areas:             opts.Areas,
+		sysd:              opts.Systemd,
+		validate:          opts.Validate,
+		pod:               opts.Podman,
+		version:           opts.Version,
+		password:          opts.Password,
+		users:             opts.Users,
+		noPassword:        opts.DisablePasswordLogin,
+		trustProxy:        opts.TrustProxyHeaders,
+		loginLimiter:      newAuthRateLimiter(30, 5*time.Minute),
+		crossOrigin:       http.NewCrossOriginProtection(),
+		wsHub:             newWSHub(),
+		oidc:              opts.OIDC,
+		oidcStates:        newOIDCStates(),
+		selinux:           opts.SELinux,
+		gpus:              opts.GPUs,
+		resolve:           opts.ResolveDigest,
+		remoteDigests:     opts.RemoteDigests,
+		remotePull:        opts.RemotePull,
+		remoteGPUs:        opts.RemoteGPUs,
+		alertTest:         opts.AlertTest,
+		agentTLS:          opts.AgentTLS,
+		defaultAgentToken: opts.DefaultAgentToken,
+		meshCfg:           opts.MeshConfig,
+		sess:              newSessions(opts.SessionTTL),
+		shareTTL:          opts.ShareTTL,
+		settings:          opts.Settings,
+		mux:               http.NewServeMux(),
 	}
 	if s.validate == nil {
 		s.validate = quadlet.Validate
@@ -307,6 +317,13 @@ func New(opts Options) *Server {
 	s.mux.HandleFunc("POST /api/login", s.handleLogin)
 	s.mux.HandleFunc("POST /api/onboarding", s.handleOnboarding)
 	s.mux.HandleFunc("POST /api/me/password", s.handleChangeMyPassword)
+	s.mux.HandleFunc("GET /api/me/totp", s.handleGetMyTOTP)
+	s.mux.HandleFunc("POST /api/me/totp/setup", s.handleSetupMyTOTP)
+	s.mux.HandleFunc("POST /api/me/totp/enable", s.handleEnableMyTOTP)
+	s.mux.HandleFunc("POST /api/me/totp/disable", s.handleDisableMyTOTP)
+	s.mux.HandleFunc("GET /api/mesh", s.handleGetMesh)
+	s.mux.HandleFunc("PUT /api/mesh/config", s.handlePutMeshConfig)
+	s.mux.HandleFunc("GET /api/auto-update", s.handleAutoUpdate)
 	s.mux.HandleFunc("GET /api/oidc/login", s.handleOIDCLogin)
 	s.mux.HandleFunc("GET /api/oidc/callback", s.handleOIDCCallback)
 	s.mux.HandleFunc("POST /api/logout", s.handleLogout)
@@ -330,6 +347,8 @@ func New(opts Options) *Server {
 	s.mux.HandleFunc("GET /api/license", s.handleLicense)
 	s.mux.HandleFunc("GET /api/nodes", s.handleNodes)
 	s.mux.HandleFunc("POST /api/nodes", s.handleAddNode)
+	s.mux.HandleFunc("POST /api/nodes/ssh-fingerprint", s.handleNodeSSHFingerprint)
+	s.mux.HandleFunc("POST /api/nodes/{id}/refresh", s.handleRefreshNode)
 	s.mux.HandleFunc("DELETE /api/nodes/{id}", s.handleDeleteNode)
 	s.mux.HandleFunc("GET /api/groups", s.handleNodeGroups)
 	s.mux.HandleFunc("PATCH /api/nodes/{id}/labels", s.handleNodeLabels)
@@ -445,6 +464,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				httpError(w, http.StatusForbidden, "complete first-login setup before using Rookery")
 				return
 			}
+			if !s.tokenAllowsRequest(sess, r) {
+				httpError(w, http.StatusForbidden, "API token is restricted to specific nodes")
+				return
+			}
 			// full access
 		case loggedIn: // viewer account
 			if s.users != nil && s.users.NeedsOnboarding(sess.user) &&
@@ -452,8 +475,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				httpError(w, http.StatusForbidden, "complete first-login setup before using Rookery")
 				return
 			}
-			if r.URL.Path == "/api/me/password" && r.Method == http.MethodPost {
-				// Any real account may rotate its own password; share links cannot.
+			if !s.tokenAllowsRequest(sess, r) {
+				httpError(w, http.StatusForbidden, "API token is restricted to specific nodes")
+				return
+			}
+			if (r.URL.Path == "/api/me/password" && r.Method == http.MethodPost) ||
+				strings.HasPrefix(r.URL.Path, "/api/me/totp") {
+				// Any real account may rotate its own password or manage its own TOTP 2FA; share links cannot.
 			} else if !readOnlyAllowed(r) {
 				httpError(w, http.StatusForbidden, "your account is view-only")
 				return

@@ -247,9 +247,9 @@ func TestAlertRedactionInSettings(t *testing.T) {
 }
 
 func TestAgentScopeBulkActionAndUpdateSafety(t *testing.T) {
-	var agentCalled string
+	var agentCalls []string
 	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		agentCalled = r.Method + " " + r.URL.RequestURI()
+		agentCalls = append(agentCalls, r.Method+" "+r.URL.RequestURI())
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 	}))
@@ -272,16 +272,23 @@ func TestAgentScopeBulkActionAndUpdateSafety(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("bulk-action status = %d: %s", rec.Code, rec.Body.String())
 	}
-	if !strings.Contains(agentCalled, "/v1/units/web.container/restart?scope=system") {
-		t.Fatalf("bulk-action did not call agent: %q", agentCalled)
+	if !strings.Contains(strings.Join(agentCalls, "\n"), "/v1/units/web.container/restart?scope=system") {
+		t.Fatalf("bulk-action did not call agent: %v", agentCalls)
 	}
 	if len(sysd.calls) != 0 {
 		t.Fatalf("bulk-action wrongly called local systemd: %v", sysd.calls)
 	}
 
-	// Update unit on agent scope must return 400 cleanly (no slice panic).
+	// Update unit on agent scope must route to the agent cleanly (no slice panic).
+	agentCalls = nil
 	rec, _ = doJSON(t, srv, "POST", "/api/units/pi.system/web.container/update", "{}")
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("agent update status = %d, want 400", rec.Code)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("agent update status = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(strings.Join(agentCalls, "\n"), "/v1/units/web.container/update?scope=system") {
+		t.Fatalf("agent update did not call agent: %v", agentCalls)
+	}
+	if len(sysd.calls) != 0 {
+		t.Fatalf("agent update wrongly called local systemd: %v", sysd.calls)
 	}
 }

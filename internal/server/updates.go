@@ -166,7 +166,27 @@ func authFilesForArea(area Area) []string {
 // and restart its service so systemd brings up the new digest.
 func (s *Server) handleUpdateUnit(w http.ResponseWriter, r *http.Request) {
 	if area, ok := s.area(r.PathValue("scope")); ok && area.ViaAgent() {
-		httpError(w, http.StatusBadRequest, "image updates are not supported on agent scopes yet")
+		name := r.PathValue("name")
+		if err := quadlet.CheckName(name); err != nil {
+			httpError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		res, err := area.Agent.UpdateUnit(r.Context(), area.AgentScope, name)
+		if err != nil {
+			httpError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		warnings := []string{}
+		if res.Error != "" {
+			warnings = append(warnings, res.Error)
+		}
+		s.audit(r, "unit.update", area.Label+"/"+name, map[string]any{"image": res.Image, "warnings": warnings})
+		s.broadcastEvent("units.changed", map[string]any{"scope": area.Label, "unit": name, "action": "update"})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"pulled":   res.Image,
+			"unit":     s.agentUnit(r, area, name),
+			"warnings": warnings,
+		})
 		return
 	}
 	area, name, path, exists, ok := s.resolveUnit(w, r)
@@ -192,6 +212,17 @@ func (s *Server) handleUpdateUnit(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) updateUnit(ctx context.Context, area Area, name, path string) (string, []string, error) {
+	if area.ViaAgent() {
+		res, err := area.Agent.UpdateUnit(ctx, area.AgentScope, name)
+		if err != nil {
+			return res.Image, nil, err
+		}
+		var warnings []string
+		if res.Error != "" {
+			warnings = append(warnings, res.Error)
+		}
+		return res.Image, warnings, nil
+	}
 	if !area.Remote() && s.pod == nil {
 		return "", nil, fmt.Errorf("podman API socket not available")
 	}

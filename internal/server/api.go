@@ -34,9 +34,11 @@ type unitJSON struct {
 	ScopeUser   string     `json:"scopeUser,omitempty"`
 	Service     string     `json:"service"`
 	Path        string     `json:"path"`
+	Subdir      string     `json:"subdir,omitempty"`
 	ReadOnly    bool       `json:"readOnly"`
 	Description string     `json:"description,omitempty"`
 	Image       string     `json:"image,omitempty"`
+	AutoUpdate  string     `json:"autoUpdate,omitempty"`
 	Pod         string     `json:"pod,omitempty"` // Pod= reference, e.g. "immich.pod"
 	Load        string     `json:"load"`
 	Active      string     `json:"active"`
@@ -48,6 +50,27 @@ type unitJSON struct {
 	GPUs        []string   `json:"gpus,omitempty"`
 	Stats       *unitStats `json:"stats,omitempty"`
 	Health      string     `json:"health,omitempty"`
+}
+
+func isReadOnlyUnitPath(area Area, p string) bool {
+	if len(area.Dirs) == 0 || area.Dirs[0] == "" {
+		return false
+	}
+	base := filepath.Clean(area.Dirs[0])
+	clean := filepath.Clean(p)
+	rel, err := filepath.Rel(base, clean)
+	if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
+		return false
+	}
+	// If the unit lives inside a symlinked subdirectory under area.Dirs[0],
+	// check whether any secondary read-only dir contains it; otherwise keep writable.
+	for _, roDir := range area.Dirs[1:] {
+		r2, err := filepath.Rel(filepath.Clean(roDir), clean)
+		if err == nil && r2 != ".." && !strings.HasPrefix(r2, ".."+string(filepath.Separator)) && !filepath.IsAbs(r2) {
+			return true
+		}
+	}
+	return len(area.Dirs) > 1 && filepath.Dir(clean) != base
 }
 
 type unitStats struct {
@@ -104,7 +127,8 @@ func (s *Server) handleListUnits(w http.ResponseWriter, r *http.Request) {
 				Node:      areaNodeID(area),
 				Service:   services[i],
 				Path:      d.unit.Path,
-				ReadOnly:  filepath.Dir(d.unit.Path) != area.Dirs[0],
+				Subdir:    d.unit.Subdir,
+				ReadOnly:  isReadOnlyUnitPath(area, d.unit.Path),
 				Load:      "unknown",
 			}
 			if i < len(statuses) {
@@ -117,6 +141,7 @@ func (s *Server) handleListUnits(w http.ResponseWriter, r *http.Request) {
 			if f, err := quadlet.Parse(d.data); d.data != nil && err == nil {
 				uj.Description, _ = f.Get("Unit", "Description")
 				uj.Image, _ = f.Get(sectionForKind(d.unit.Kind), "Image")
+				uj.AutoUpdate, _ = f.Get("Container", "AutoUpdate")
 				uj.Pod, _ = f.Get("Container", "Pod")
 				uj.GPUs = quadlet.GPURefs(f)
 			}
@@ -168,6 +193,16 @@ func (s *Server) resolveUnit(w http.ResponseWriter, r *http.Request) (area Area,
 			return area, name, p, true, true
 		}
 	}
+	// Subdirectory Quadlets: if not at top level, check discovered units.
+	if !area.Remote() && !area.ViaAgent() {
+		if found, err := discoverArea(r.Context(), area); err == nil {
+			for _, d := range found {
+				if d.unit.Name == name {
+					return area, name, d.unit.Path, true, true
+				}
+			}
+		}
+	}
 	return area, name, joinUnitPath(area, area.Dirs[0], name), false, true
 }
 
@@ -179,7 +214,7 @@ func (s *Server) unitJSONFor(r *http.Request, area Area, name, path string) unit
 		Scope:    area.Label,
 		Service:  service,
 		Path:     path,
-		ReadOnly: filepath.Dir(path) != area.Dirs[0],
+		ReadOnly: isReadOnlyUnitPath(area, path),
 		Load:     "unknown",
 	}
 	if statuses, err := s.sysd.Status(r.Context(), area.Scope, []string{service}); err == nil && len(statuses) == 1 {

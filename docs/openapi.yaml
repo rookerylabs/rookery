@@ -275,13 +275,78 @@ paths:
         "200": { description: Display fields and attached containers }
   /api/nodes:
     get:
-      summary: List fleet nodes, host metrics, scopes, and license status
+      summary: List fleet nodes, host metrics, scopes, agent versions, mesh status, and license status
       responses:
         "200": { description: Node inventory }
     post:
-      summary: Add an SSH remote node (admin)
+      summary: Add an SSH remote node or runtime rookery-agent node (admin)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id]
+              properties:
+                kind: { type: string, enum: [ssh, agent], default: ssh }
+                id: { type: string }
+                target: { type: string, description: SSH target (user@host) }
+                acceptHostKey: { type: string, description: Verified known_hosts line to pin before SSH probe }
+                url: { type: string, description: Agent base URL (http:// or https://) }
+                token: { type: string, description: Per-agent bearer token (optional if default -agent-token is set) }
+                caPem: { type: string, description: Optional custom CA PEM certificate for private agent TLS }
       responses:
         "200": { description: Updated node inventory }
+  /api/nodes/ssh-fingerprint:
+    post:
+      summary: Scan an SSH target's host-key SHA-256 fingerprints before pinning (admin)
+      responses:
+        "200": { description: Host key fingerprints }
+  /api/nodes/{id}/refresh:
+    post:
+      summary: Re-probe an agent node to discover updated scopes, agent version, and mesh interfaces (admin)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Updated node inventory }
+  /api/mesh:
+    get:
+      summary: Discover local overlay networks (Tailscale/Headscale, NetBird, ZeroTier) and configured mesh API peers
+      responses:
+        "200": { description: Mesh provider statuses, discovered peers, and masked config }
+  /api/mesh/config:
+    put:
+      summary: Configure Headscale, NetBird, or ZeroTier API credentials for peer discovery (admin)
+      responses:
+        "200": { description: Masked mesh config status }
+  /api/me/totp:
+    get:
+      summary: Check whether TOTP 2FA is enabled for the current interactive user
+      responses:
+        "200": { description: TOTP status }
+  /api/me/totp/setup:
+    post:
+      summary: Generate a pending RFC 6238 TOTP secret and otpauth URI for the current user
+      responses:
+        "200": { description: Pending secret and otpauthUri }
+  /api/me/totp/enable:
+    post:
+      summary: Verify a 6-digit TOTP code and activate 2FA on the current account
+      responses:
+        "200": { description: TOTP enabled }
+  /api/me/totp/disable:
+    post:
+      summary: Disable TOTP 2FA after confirming current password and TOTP code
+      responses:
+        "200": { description: TOTP disabled }
+  /api/auto-update:
+    get:
+      summary: Inspect podman-auto-update.timer status and dry-run pending Quadlet auto-updates
+      responses:
+        "200": { description: Timer status and dry-run unit list }
   /api/host:
     get:
       summary: Local host metrics and Podman info
@@ -315,6 +380,10 @@ paths:
                 name: { type: string, pattern: "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$" }
                 role: { type: string, enum: [admin, viewer] }
                 expiresAt: { type: string, format: date-time }
+                nodes:
+                  type: array
+                  items: { type: string }
+                  description: Optional list of node IDs this token is restricted to
       responses:
         "200": { description: Newly minted one-time token }
   /api/tokens/{name}:

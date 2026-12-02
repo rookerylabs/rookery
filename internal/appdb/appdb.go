@@ -12,7 +12,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const CurrentSchema = 8
+const CurrentSchema = 9
 
 // Open opens rookery.db and applies all schema migrations.
 func Open(path string) (*sql.DB, error) {
@@ -207,6 +207,29 @@ func applyMigration(db *sql.DB, version int) error {
 	name TEXT PRIMARY KEY,
 	value_hex TEXT NOT NULL,
 	created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+)`); err != nil {
+			return err
+		}
+	case 9:
+		if _, err := tx.Exec(`ALTER TABLE api_tokens ADD COLUMN nodes_json TEXT NOT NULL DEFAULT '[]'`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`CREATE TABLE user_totp (
+	username TEXT PRIMARY KEY,
+	secret_b32 TEXT NOT NULL,
+	enabled INTEGER NOT NULL DEFAULT 0,
+	created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	enabled_at TEXT NOT NULL DEFAULT ''
+)`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`CREATE TABLE agent_nodes (
+	alias TEXT PRIMARY KEY,
+	url TEXT NOT NULL,
+	token TEXT NOT NULL DEFAULT '',
+	ca_pem TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 )`); err != nil {
 			return err
 		}

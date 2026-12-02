@@ -21,7 +21,10 @@ import {
   Download,
   Eye,
   FileClock,
+  Fingerprint,
+  Folder,
   Gauge,
+  Globe,
   Gpu,
   HardDrive,
   Home,
@@ -48,6 +51,7 @@ import {
   Settings,
   Share2,
   Shield,
+  ShieldCheck,
   SquarePen,
   Sun,
   Trash2,
@@ -60,14 +64,24 @@ import {
 import React, { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, Navigate, Route, Routes, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import {
+  addNode as apiAddNode,
   ApiContext,
+  createToken as apiCreateToken,
+  disableTOTP as apiDisableTOTP,
+  enableTOTP as apiEnableTOTP,
+  getMesh as apiGetMesh,
   gpuOnNode,
+  login as apiLogin,
   nodeColor,
   NodeColorContext,
   NodeSelContext,
   onNode,
+  refreshNode as apiRefreshNode,
   request,
   ResourcesContext,
+  saveMeshConfig as apiSaveMeshConfig,
+  scanSSHFingerprint as apiScanSSHFingerprint,
+  setupTOTP as apiSetupTOTP,
   UnitsContext,
   useApi,
   useApiContext,
@@ -84,26 +98,37 @@ import { checkQuadletSyntax, unitFileLanguage } from "./quadlet-syntax";
 import { buildPairingURI, encodeQRMatrix } from "./qr";
 import { createEventDispatcher, openChannel } from "./ws";
 import {
+  APIToken,
   AuthState,
   AuditEvent,
   diskPct,
   escapeCsvCell,
   fmtBytes,
   fmtRate,
+  formatAgentUrlFromIP,
   GPUDevice,
   HEX_COLOR_RE,
   HostInfo,
   insertIntoSection,
   LicenseStatus,
   ManagedNode,
+  MeshConfigSummary,
+  MeshPeer,
+  MeshProviderStatus,
+  MeshResponse,
   NodeCounts,
   NodeGroup,
+  parseNodeList,
   PolicyFinding,
   Resource,
   lineDiff,
   sanitizeHexColor,
+  sanitizeNodeId,
+  signatureStatusMeta,
+  SSHFingerprint,
   stateClass,
   stateLabel,
+  TOTPSetupResponse,
   Unit,
   UnitState,
   UpdateInfo,
@@ -229,6 +254,8 @@ export function App() {
         role: body.role || "",
         oidc: body.oidc || null,
         passwordLogin: body.passwordLogin !== false,
+        totpEnabled: !!body.totpEnabled,
+        nodes: body.nodes,
       });
     } catch (e) {
       setAuth(defaultAuth);
@@ -665,17 +692,32 @@ function LoginView({ reloadAuth }: { reloadAuth: () => Promise<void> }) {
   const { auth } = useApiContext();
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
+  const [totp, setTotp] = useState("");
+  const [totpRequired, setTotpRequired] = useState(false);
   const [error, setError] = useState("");
+  const totpInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (totpRequired) {
+      totpInputRef.current?.focus();
+    }
+  }, [totpRequired]);
 
   async function submit(ev: FormEvent) {
     ev.preventDefault();
     setError("");
-    try {
-      await request("/api/login", { method: "POST", body: JSON.stringify({ username, password }) });
+    const res = await apiLogin(username, password, totpRequired ? totp : undefined);
+    if (res.ok) {
       await reloadAuth();
-    } catch (e) {
-      setError((e as Error).message);
+      return;
     }
+    if (res.totpRequired) {
+      const wasRequired = totpRequired;
+      setTotpRequired(true);
+      setError(wasRequired ? res.error : "Enter the 6-digit code from your authenticator app.");
+      return;
+    }
+    setError(res.error);
   }
 
   return (
@@ -687,9 +729,41 @@ function LoginView({ reloadAuth }: { reloadAuth: () => Promise<void> }) {
         {auth.oidc?.enabled && auth.passwordLogin && <div className="separator"><span>or</span></div>}
         {auth.passwordLogin && (
           <form onSubmit={submit} className="stack-form">
-            <input className="input" placeholder="Username or email" autoComplete="username" value={username} onChange={(e) => setUsername(e.target.value)} />
-            <input className="input" placeholder="Password" type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} />
-            <button className="btn btn-accent full">Sign in</button>
+            <input
+              className="input"
+              placeholder="Username or email"
+              autoComplete="username"
+              value={username}
+              onChange={(e) => {
+                setUsername(e.target.value);
+                if (totpRequired) {
+                  setTotpRequired(false);
+                  setTotp("");
+                }
+              }}
+            />
+            <input
+              className="input"
+              placeholder="Password"
+              type="password"
+              autoComplete="current-password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+            />
+            {totpRequired && (
+              <input
+                ref={totpInputRef}
+                className="input"
+                placeholder="6-digit authenticator code"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                pattern="[0-9 ]*"
+                maxLength={7}
+                value={totp}
+                onChange={(e) => setTotp(e.target.value)}
+              />
+            )}
+            <button className="btn btn-accent full">{totpRequired ? "Verify & sign in" : "Sign in"}</button>
           </form>
         )}
         {error && <p className="banner banner-error">{error}</p>}
@@ -1013,7 +1087,7 @@ function UnitsPage({ view }: { view: ResourceView }) {
       const cls = stateClass(u);
       if (scope !== "all" && u.scope !== scope) return false;
       if (status !== "all" && cls !== status) return false;
-      return !needle || `${u.name} ${u.description || ""} ${u.image || ""} ${u.pod || ""}`.toLowerCase().includes(needle);
+      return !needle || `${u.name} ${u.description || ""} ${u.image || ""} ${u.pod || ""} ${u.subdir || ""} ${u.autoUpdate || ""}`.toLowerCase().includes(needle);
     });
     return rows.sort((a, b) => {
       const av = sort === "state" ? stateLabel(a) : sort === "scope" ? a.scope : sort === "kind" ? a.kind : a.name;
@@ -1320,7 +1394,11 @@ function UnitRow({ unit, onChanged, compact = false }: { unit: Unit; onChanged: 
         {/* one glyph carries both kind and state: the type icon, colored by state */}
         <span className={`state-icon ${cls}`} title={`${unit.kind} · ${cls}`} aria-label={`${unit.kind} ${cls}`}><KindIcon kind={unit.kind} size={17} /></span>
         <span className="unit-main">
-          <span className="unit-title">{displayName(unit.name)}</span>
+          <span className="unit-title-row">
+            <span className="unit-title">{displayName(unit.name)}</span>
+            {unit.subdir && <span className="badge badge-subtle" title={`Stack folder: ${unit.subdir}`}><Folder size={11} /> {unit.subdir}</span>}
+            {unit.autoUpdate && <span className="badge badge-subtle" title={`AutoUpdate=${unit.autoUpdate}`}><RefreshCw size={11} /> {unit.autoUpdate}</span>}
+          </span>
           {!compact && <span className="unit-sub">{unit.description || unit.image || unit.path || ""}</span>}
         </span>
       </Link>
@@ -1566,6 +1644,8 @@ function OverviewTab({ unit, members }: { unit: Unit; members: Unit[] }) {
           ["Scope type", unit.scopeKind || (unit.scope === "system" ? "rootful" : "rootless")],
           ["Scope user", unit.scopeUser || "n/a"],
           ["Image", unit.image || "n/a"],
+          ...(unit.subdir ? [["Stack folder", unit.subdir] as [string, string]] : []),
+          ...(unit.autoUpdate ? [["Auto-update", unit.autoUpdate] as [string, string]] : []),
           ["Restarts", String(unit.restarts || 0)],
           ["Health", unit.health || "n/a"],
           ["CPU", unit.stats ? `${(unit.stats.cpuPct || 0).toFixed(1)}%` : "n/a"],
@@ -1912,17 +1992,74 @@ function actionIcon(action: string) {
 
 function FleetView() {
   const api = useApi();
-  const { auth, toast } = useApiContext();
+  const { auth, setAuth, toast } = useApiContext();
   const [nodes, setNodes] = useState<ManagedNode[]>([]);
   const [groups, setGroups] = useState<NodeGroup[]>([]);
   const [license, setLicense] = useState<LicenseStatus | null>(null);
+  const [mesh, setMesh] = useState<MeshResponse | null>(null);
+  const [meshLoading, setMeshLoading] = useState(true);
   const [loading, setLoading] = useState(true);
+  const [addKind, setAddKind] = useState<"ssh" | "agent">("ssh");
   const [newNodeID, setNewNodeID] = useState("");
   const [newNodeTarget, setNewNodeTarget] = useState("");
+  const [newAgentURL, setNewAgentURL] = useState("");
+  const [newAgentToken, setNewAgentToken] = useState("");
+  const [newAgentCAPEM, setNewAgentCAPEM] = useState("");
+  const [scanningFP, setScanningFP] = useState(false);
+  const [sshHost, setSSHHost] = useState("");
+  const [sshFingerprints, setSSHFingerprints] = useState<SSHFingerprint[]>([]);
+  const [selectedKeyLine, setSelectedKeyLine] = useState("");
+  const [pinHostKey, setPinHostKey] = useState(false);
+  const [addingNode, setAddingNode] = useState(false);
   const [q, setQ] = useState("");
   const [params, setParams] = useSearchParams();
-  const addOpen = auth.role === "admin" && !auth.readOnly && params.get("new") === "1";
-  function closeAdd() { const next = new URLSearchParams(params); next.delete("new"); setParams(next, { replace: true }); }
+  const editable = auth.role === "admin" && !auth.readOnly;
+  const atNodeLimit = !!license && !license.enterpriseAvailable && license.nodesRemaining <= 0;
+  const addOpen = editable && params.get("new") === "1";
+
+  function openAdd() {
+    const next = new URLSearchParams(params);
+    next.set("new", "1");
+    setParams(next, { replace: true });
+  }
+  function closeAdd() {
+    const next = new URLSearchParams(params);
+    next.delete("new");
+    setParams(next, { replace: true });
+  }
+  function resetSSHScan() {
+    setSSHHost("");
+    setSSHFingerprints([]);
+    setSelectedKeyLine("");
+    setPinHostKey(false);
+  }
+  function prefillFromPeer(peer: MeshPeer, kind: "agent" | "ssh") {
+    const suggestedId = sanitizeNodeId(peer.name || peer.hostname || peer.id) || "node";
+    setAddKind(kind);
+    setNewNodeID(suggestedId);
+    resetSSHScan();
+    if (kind === "agent") {
+      setNewAgentURL(formatAgentUrlFromIP(peer.ip));
+      setNewAgentToken("");
+      setNewAgentCAPEM("");
+    } else {
+      setNewNodeTarget(`root@${peer.ip}`);
+    }
+    openAdd();
+  }
+
+  const loadMesh = useCallback(async () => {
+    setMeshLoading(true);
+    try {
+      const data = await apiGetMesh(setAuth);
+      setMesh(data);
+    } catch {
+      // Mesh discovery is optional; keep fleet usable if unavailable.
+    } finally {
+      setMeshLoading(false);
+    }
+  }, [setAuth]);
+
   const load = useCallback(async () => {
     try {
       const { body } = await api<{ nodes?: ManagedNode[]; license?: LicenseStatus }>("/api/nodes");
@@ -1936,25 +2073,91 @@ function FleetView() {
       setLoading(false);
     }
   }, [api, toast]);
-  useEffect(() => { load(); }, [load]);
+
+  useEffect(() => {
+    void load();
+    void loadMesh();
+  }, [load, loadMesh]);
+
   const totalUnits = nodes.reduce((sum, n) => sum + n.units, 0);
   const failed = nodes.reduce((sum, n) => sum + n.failed, 0);
   const filteredNodes = nodes.filter((node) => {
     const needle = q.trim().toLowerCase();
-    return !needle || `${node.id} ${node.address || ""} ${(node.labels || []).join(" ")} ${node.errors?.join(" ") || ""}`.toLowerCase().includes(needle);
+    const meshText = (node.mesh || []).map((m) => `${m.provider} ${m.selfIp || ""}`).join(" ");
+    return !needle || `${node.id} ${node.kind || ""} ${node.address || ""} ${node.agentUrl || ""} ${meshText} ${(node.labels || []).join(" ")} ${node.errors?.join(" ") || ""}`.toLowerCase().includes(needle);
   });
-  async function addNode() {
+
+  async function scanFingerprint() {
+    if (!newNodeTarget.trim()) return;
+    setScanningFP(true);
+    resetSSHScan();
     try {
-      await api("/api/nodes", { method: "POST", body: JSON.stringify({ id: newNodeID, target: newNodeTarget }) });
-      setNewNodeID("");
-      setNewNodeTarget("");
-      toast("remote node added");
-      closeAdd();
-      load();
+      const res = await apiScanSSHFingerprint(newNodeTarget.trim(), setAuth);
+      const fps = res.fingerprints || [];
+      setSSHHost(res.host || newNodeTarget.trim());
+      setSSHFingerprints(fps);
+      if (fps.length > 0) {
+        const preferred = fps.find((f) => f.keyType.includes("ed25519")) || fps[0];
+        setSelectedKeyLine(preferred.keyLine);
+        setPinHostKey(true);
+      } else {
+        toast("no SSH host keys returned", true);
+      }
     } catch (e) {
       toast((e as Error).message, true);
+    } finally {
+      setScanningFP(false);
     }
   }
+
+  async function addNode() {
+    setAddingNode(true);
+    try {
+      if (addKind === "agent") {
+        await apiAddNode(
+          {
+            kind: "agent",
+            id: newNodeID.trim(),
+            url: newAgentURL.trim(),
+            token: newAgentToken.trim() || undefined,
+            caPem: newAgentCAPEM.trim() || undefined,
+          },
+          setAuth,
+        );
+        setNewNodeID("");
+        setNewAgentURL("");
+        setNewAgentToken("");
+        setNewAgentCAPEM("");
+        toast("agent node added");
+      } else {
+        await apiAddNode(
+          {
+            kind: "ssh",
+            id: newNodeID.trim(),
+            target: newNodeTarget.trim(),
+            acceptHostKey: pinHostKey && selectedKeyLine ? selectedKeyLine : undefined,
+          },
+          setAuth,
+        );
+        setNewNodeID("");
+        setNewNodeTarget("");
+        resetSSHScan();
+        toast("SSH node added");
+      }
+      closeAdd();
+      void load();
+      void loadMesh();
+    } catch (e) {
+      toast((e as Error).message, true);
+    } finally {
+      setAddingNode(false);
+    }
+  }
+
+  const canSubmitAdd = addKind === "agent"
+    ? !!newNodeID.trim() && !!newAgentURL.trim()
+    : !!newNodeID.trim() && !!newNodeTarget.trim();
+
   return (
     <Page title="Fleet" kicker="Managed Podman nodes">
       <div className="tiles">
@@ -1965,17 +2168,97 @@ function FleetView() {
         <MetricTile label={license ? `${license.edition}${license.enterpriseAvailable ? "" : " (free)"}` : "unknown"} value="Edition" tone="dim" />
       </div>
       {license?.message && <p className={`banner ${license.enterpriseAvailable ? "" : "banner-warn"}`}>{license.message}</p>}
-      {addOpen && <Overlay title="Add remote node" onClose={closeAdd}>
+      {addOpen && <Overlay title="Add node" onClose={closeAdd}>
         <div className="stack-form">
-          <label className="stack-field"><span>Node ID</span><input className="input" placeholder="e.g. nas" value={newNodeID} onChange={(e) => setNewNodeID(e.target.value)} /></label>
-          <label className="stack-field"><span>SSH target</span><input className="input" placeholder="e.g. root@nas.local" value={newNodeTarget} onChange={(e) => setNewNodeTarget(e.target.value)} /></label>
-          <button className="btn btn-accent" disabled={!newNodeID || !newNodeTarget} onClick={addNode}><Plus size={16} /> Add node</button>
+          <div className="segmented text-segmented" role="tablist" aria-label="Node connection type">
+            <button type="button" role="tab" aria-selected={addKind === "ssh"} className={addKind === "ssh" ? "active" : ""} onClick={() => setAddKind("ssh")}>SSH host</button>
+            <button type="button" role="tab" aria-selected={addKind === "agent"} className={addKind === "agent" ? "active" : ""} onClick={() => setAddKind("agent")}>Rookery Agent</button>
+          </div>
+          <label className="wizard-field">
+            <span>Node ID</span>
+            <input className="input" placeholder={addKind === "agent" ? "e.g. edge-01" : "e.g. nas"} value={newNodeID} onChange={(e) => setNewNodeID(e.target.value)} />
+          </label>
+          {addKind === "ssh" ? (
+            <>
+              <label className="wizard-field">
+                <span>SSH target</span>
+                <div className="action-row">
+                  <input
+                    className="input grow"
+                    placeholder="e.g. root@nas.local"
+                    value={newNodeTarget}
+                    onChange={(e) => {
+                      setNewNodeTarget(e.target.value);
+                      if (sshFingerprints.length) resetSSHScan();
+                    }}
+                  />
+                  <button type="button" className="btn" disabled={!newNodeTarget.trim() || scanningFP} onClick={scanFingerprint}>
+                    {scanningFP ? <RefreshCw className="spin" size={15} /> : <Fingerprint size={15} />} Verify SSH fingerprint
+                  </button>
+                </div>
+              </label>
+              {sshFingerprints.length > 0 && (
+                <div className="fp-box">
+                  <div className="fp-head">
+                    <strong>SSH host keys for <code>{sshHost}</code></strong>
+                    <label className="check">
+                      <input type="checkbox" checked={pinHostKey} onChange={(e) => setPinHostKey(e.target.checked)} />
+                      Pin selected key
+                    </label>
+                  </div>
+                  <div className="fp-list">
+                    {sshFingerprints.map((fp) => (
+                      <label className={`fp-item ${selectedKeyLine === fp.keyLine && pinHostKey ? "selected" : ""}`} key={fp.keyLine}>
+                        <input
+                          type="radio"
+                          name="ssh-fp"
+                          checked={selectedKeyLine === fp.keyLine}
+                          onChange={() => {
+                            setSelectedKeyLine(fp.keyLine);
+                            setPinHostKey(true);
+                          }}
+                        />
+                        <span className="badge">{fp.keyType}</span>
+                        <code>{fp.fingerprint}</code>
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </>
+          ) : (
+            <>
+              <label className="wizard-field">
+                <span>Agent URL</span>
+                <input className="input" placeholder="https://100.64.0.5:7666" value={newAgentURL} onChange={(e) => setNewAgentURL(e.target.value)} />
+              </label>
+              <label className="wizard-field">
+                <span>Agent token <span className="muted">(optional if default -agent-token is configured)</span></span>
+                <input className="input" type="password" autoComplete="off" placeholder="Bearer token" value={newAgentToken} onChange={(e) => setNewAgentToken(e.target.value)} />
+              </label>
+              <label className="wizard-field">
+                <span>Custom CA PEM <span className="muted">(optional)</span></span>
+                <textarea className="code-editor short" spellCheck={false} placeholder="-----BEGIN CERTIFICATE-----&#10;..." value={newAgentCAPEM} onChange={(e) => setNewAgentCAPEM(e.target.value)} />
+              </label>
+            </>
+          )}
+          <button type="button" className="btn btn-accent" disabled={!canSubmitAdd || addingNode} onClick={addNode}>
+            {addingNode ? <RefreshCw className="spin" size={16} /> : <Plus size={16} />} {addKind === "agent" ? "Add agent node" : "Add SSH node"}
+          </button>
         </div>
       </Overlay>}
       <Panel title="Nodes" icon={Network}>
         <div className="filterbar node-filterbar"><label className="searchbox"><Search size={16} /><input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search nodes..." /></label></div>
-        {loading ? <p className="muted">Loading nodes...</p> : filteredNodes.length ? filteredNodes.map((node) => <NodeRow key={node.id} node={node} editable={auth.role === "admin" && !auth.readOnly} onChanged={load} />) : <p className="muted">No matching nodes.</p>}
+        {loading ? <p className="muted">Loading nodes...</p> : filteredNodes.length ? filteredNodes.map((node) => <NodeRow key={node.id} node={node} editable={editable} onChanged={() => { void load(); void loadMesh(); }} />) : <p className="muted">No matching nodes.</p>}
       </Panel>
+      <MeshNetworksPanel
+        mesh={mesh}
+        loading={meshLoading}
+        editable={editable}
+        atNodeLimit={atNodeLimit}
+        onRefresh={loadMesh}
+        onPrefillPeer={prefillFromPeer}
+      />
       <Panel title="Groups" icon={ListFilter}>
         {groups.length ? groups.map((group) => <div className="history-row" key={group.label}>
           <div><strong>{group.label}</strong><div className="muted">{group.nodes.join(", ")}</div></div>
@@ -1990,17 +2273,241 @@ function FleetView() {
   );
 }
 
+function MeshNetworksPanel({
+  mesh,
+  loading,
+  editable,
+  atNodeLimit,
+  onRefresh,
+  onPrefillPeer,
+}: {
+  mesh: MeshResponse | null;
+  loading: boolean;
+  editable: boolean;
+  atNodeLimit: boolean;
+  onRefresh: () => Promise<void>;
+  onPrefillPeer: (peer: MeshPeer, kind: "agent" | "ssh") => void;
+}) {
+  const { setAuth, toast } = useApiContext();
+  const [configOpen, setConfigOpen] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [hsUrl, setHsUrl] = useState("");
+  const [hsKey, setHsKey] = useState("");
+  const [hsClearKey, setHsClearKey] = useState(false);
+  const [nbUrl, setNbUrl] = useState("");
+  const [nbKey, setNbKey] = useState("");
+  const [nbClearKey, setNbClearKey] = useState(false);
+  const [ztUrl, setZtUrl] = useState("");
+  const [ztNetId, setZtNetId] = useState("");
+  const [ztKey, setZtKey] = useState("");
+  const [ztClearKey, setZtClearKey] = useState(false);
+
+  const cfg: MeshConfigSummary | undefined = mesh?.config;
+
+  useEffect(() => {
+    if (!cfg) return;
+    setHsUrl(cfg.headscale.url || "");
+    setNbUrl(cfg.netbird.url || "");
+    setZtUrl(cfg.zerotier.url || "");
+    setZtNetId(cfg.zerotier.networkId || "");
+  }, [cfg]);
+
+  async function saveConfig(ev: FormEvent) {
+    ev.preventDefault();
+    setSaving(true);
+    try {
+      await apiSaveMeshConfig(
+        {
+          headscale: cfg?.headscale.locked ? undefined : {
+            url: hsUrl.trim(),
+            apiKey: hsKey.trim() || undefined,
+            clearApiKey: hsClearKey || undefined,
+          },
+          netbird: cfg?.netbird.locked ? undefined : {
+            url: nbUrl.trim(),
+            apiKey: nbKey.trim() || undefined,
+            clearApiKey: nbClearKey || undefined,
+          },
+          zerotier: cfg?.zerotier.locked ? undefined : {
+            url: ztUrl.trim(),
+            networkId: ztNetId.trim(),
+            apiKey: ztKey.trim() || undefined,
+            clearApiKey: ztClearKey || undefined,
+          },
+        },
+        setAuth,
+      );
+      setHsKey("");
+      setHsClearKey(false);
+      setNbKey("");
+      setNbClearKey(false);
+      setZtKey("");
+      setZtClearKey(false);
+      toast("mesh configuration saved");
+      setConfigOpen(false);
+      await onRefresh();
+    } catch (e) {
+      toast((e as Error).message, true);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const providers: MeshProviderStatus[] = mesh?.providers || [];
+  const peers: MeshPeer[] = mesh?.peers || [];
+
+  return (
+    <Panel
+      title="Mesh networks"
+      icon={Globe}
+      action={
+        <div className="action-row">
+          <button type="button" className="btn btn-sm" disabled={loading} onClick={() => void onRefresh()}>
+            <RefreshCw className={loading ? "spin" : ""} size={14} /> Refresh
+          </button>
+          {editable && (
+            <button type="button" className="btn btn-sm" aria-expanded={configOpen} onClick={() => setConfigOpen((v) => !v)}>
+              <Settings size={14} /> {configOpen ? "Hide Mesh APIs" : "Configure Mesh APIs"}
+            </button>
+          )}
+        </div>
+      }
+    >
+      {configOpen && editable && (
+        <form className="mesh-config-form" onSubmit={saveConfig}>
+          <div className="mesh-config-grid">
+            <div className="mesh-config-card">
+              <div className="mesh-config-head">
+                <strong>Headscale</strong>
+                <span className="action-row">
+                  {cfg?.headscale.hasApiKey && <span className="badge badge-running">Key saved</span>}
+                  {cfg?.headscale.locked && <span className="badge badge-warn">locked</span>}
+                </span>
+              </div>
+              <input className="input" disabled={cfg?.headscale.locked} placeholder="https://headscale.example.com" value={hsUrl} onChange={(e) => setHsUrl(e.target.value)} />
+              <input className="input" type="password" autoComplete="off" disabled={cfg?.headscale.locked} placeholder={cfg?.headscale.hasApiKey ? "Key saved — leave blank to keep" : "Headscale API key"} value={hsKey} onChange={(e) => setHsKey(e.target.value)} />
+              {cfg?.headscale.hasApiKey && !cfg.headscale.locked && (
+                <label className="check"><input type="checkbox" checked={hsClearKey} onChange={(e) => setHsClearKey(e.target.checked)} /> Clear saved key</label>
+              )}
+            </div>
+            <div className="mesh-config-card">
+              <div className="mesh-config-head">
+                <strong>NetBird</strong>
+                <span className="action-row">
+                  {cfg?.netbird.hasApiKey && <span className="badge badge-running">Key saved</span>}
+                  {cfg?.netbird.locked && <span className="badge badge-warn">locked</span>}
+                </span>
+              </div>
+              <input className="input" disabled={cfg?.netbird.locked} placeholder="https://api.netbird.io (optional)" value={nbUrl} onChange={(e) => setNbUrl(e.target.value)} />
+              <input className="input" type="password" autoComplete="off" disabled={cfg?.netbird.locked} placeholder={cfg?.netbird.hasApiKey ? "Key saved — leave blank to keep" : "NetBird API token"} value={nbKey} onChange={(e) => setNbKey(e.target.value)} />
+              {cfg?.netbird.hasApiKey && !cfg.netbird.locked && (
+                <label className="check"><input type="checkbox" checked={nbClearKey} onChange={(e) => setNbClearKey(e.target.checked)} /> Clear saved key</label>
+              )}
+            </div>
+            <div className="mesh-config-card">
+              <div className="mesh-config-head">
+                <strong>ZeroTier</strong>
+                <span className="action-row">
+                  {cfg?.zerotier.hasApiKey && <span className="badge badge-running">Key saved</span>}
+                  {cfg?.zerotier.locked && <span className="badge badge-warn">locked</span>}
+                </span>
+              </div>
+              <input className="input" disabled={cfg?.zerotier.locked} placeholder="Network ID" value={ztNetId} onChange={(e) => setZtNetId(e.target.value)} />
+              <input className="input" disabled={cfg?.zerotier.locked} placeholder="https://api.zerotier.com (optional)" value={ztUrl} onChange={(e) => setZtUrl(e.target.value)} />
+              <input className="input" type="password" autoComplete="off" disabled={cfg?.zerotier.locked} placeholder={cfg?.zerotier.hasApiKey ? "Key saved — leave blank to keep" : "ZeroTier API token"} value={ztKey} onChange={(e) => setZtKey(e.target.value)} />
+              {cfg?.zerotier.hasApiKey && !cfg.zerotier.locked && (
+                <label className="check"><input type="checkbox" checked={ztClearKey} onChange={(e) => setZtClearKey(e.target.checked)} /> Clear saved key</label>
+              )}
+            </div>
+          </div>
+          <div className="action-row">
+            <button type="submit" className="btn btn-accent btn-sm" disabled={saving}>
+              {saving ? <RefreshCw className="spin" size={14} /> : <Save size={14} />} Save mesh config
+            </button>
+            <button type="button" className="btn btn-sm btn-ghost" onClick={() => setConfigOpen(false)}>Cancel</button>
+          </div>
+        </form>
+      )}
+      {providers.length > 0 ? (
+        <div className="mesh-providers">
+          {providers.map((p, idx) => (
+            <div className="mesh-provider-pill" key={`${p.provider}-${p.source}-${p.networkId || idx}`}>
+              <span className={`dot ${p.connected ? "running" : "stopped"}`} />
+              <strong>{p.provider}</strong>
+              <span className="badge">{p.source}</span>
+              {p.selfIp && <code>{p.selfIp}</code>}
+              <span className="muted">{p.peerCount} peer{p.peerCount === 1 ? "" : "s"}</span>
+              {p.error && <span className="warn-text">{p.error}</span>}
+            </div>
+          ))}
+        </div>
+      ) : (
+        !loading && <p className="muted">No local Tailscale, Headscale, NetBird, or ZeroTier overlay detected. Configure a Headscale, NetBird, or ZeroTier API connector to discover fleet peers.</p>
+      )}
+      {peers.length > 0 && (
+        <div className="mesh-peers-list">
+          {peers.map((peer) => (
+            <div className="history-row mesh-peer-row" key={`${peer.provider}-${peer.id}-${peer.ip}`}>
+              <span className={`dot ${peer.online ? "running" : "stopped"}`} title={peer.online ? "online" : "offline"} />
+              <div className="node-id-block">
+                <div>
+                  <strong>{peer.name}</strong>
+                  {peer.dnsName && peer.dnsName !== peer.name && <span className="muted"> · {peer.dnsName}</span>}
+                </div>
+                <div className="muted node-meta">
+                  <code>{peer.ip}</code>
+                  {peer.os ? ` · ${peer.os}` : ""}
+                </div>
+              </div>
+              <span className="badge">{peer.provider}</span>
+              {peer.tags?.map((tag) => <span className="badge badge-subtle" key={tag}>{tag}</span>)}
+              {peer.self && <span className="badge">this host</span>}
+              {peer.managed && <span className="badge badge-running">Managed{peer.managedNodeId ? ` · ${peer.managedNodeId}` : ""}</span>}
+              <span className="grow" />
+              {editable && !peer.self && !peer.managed && peer.ip && (
+                <span className="action-row">
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={atNodeLimit}
+                    title={atNodeLimit ? "Node limit reached" : `Add ${peer.name} as Rookery Agent`}
+                    onClick={() => onPrefillPeer(peer, "agent")}
+                  >
+                    <Plus size={14} /> Add as Agent
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={atNodeLimit}
+                    title={atNodeLimit ? "Node limit reached" : `Add ${peer.name} as SSH host`}
+                    onClick={() => onPrefillPeer(peer, "ssh")}
+                  >
+                    <Plus size={14} /> Add as SSH
+                  </button>
+                </span>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </Panel>
+  );
+}
+
 function NodeRow({ node, editable, onChanged }: { node: ManagedNode; editable?: boolean; onChanged: () => void }) {
   const api = useApi();
-  const { toast } = useApiContext();
+  const { setAuth, toast } = useApiContext();
   const { setSel } = useNodeSel();
   const navigate = useNavigate();
   const [labelsOpen, setLabelsOpen] = useState(false);
   const [detailOpen, setDetailOpen] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const safeNodeColor = sanitizeHexColor(node.color, nodeColor(node.id));
   const [labelDraft, setLabelDraft] = useState(node.labels?.join(", ") || "");
   const [nameDraft, setNameDraft] = useState(node.displayName || "");
   const [colorDraft, setColorDraft] = useState(safeNodeColor);
+  const kind = node.kind || (node.local ? "local" : "ssh");
+  const removable = editable && !node.local && (node.runtime ?? !!node.address);
   const scopeText = node.scopes.map((s) => s.system ? `${s.label} (rootful)` : `${s.label} (${s.user || "user"} rootless)`).join(", ");
   const rootful = node.rootful || { units: 0, running: 0, failed: 0, unknown: 0 };
   const rootless = node.rootless || { units: 0, running: 0, failed: 0, unknown: 0 };
@@ -2016,11 +2523,23 @@ function NodeRow({ node, editable, onChanged }: { node: ManagedNode; editable?: 
       toast((e as Error).message, true);
     }
   }
+  async function handleRefresh() {
+    setRefreshing(true);
+    try {
+      await apiRefreshNode(node.id, setAuth);
+      toast(`refreshed ${node.id}`);
+      onChanged();
+    } catch (e) {
+      toast((e as Error).message, true);
+    } finally {
+      setRefreshing(false);
+    }
+  }
   async function removeNode() {
-    if (!confirm(`Remove remote node ${node.id}?`)) return;
+    if (!confirm(`Remove ${kind === "agent" ? "agent" : "remote"} node ${node.id}?`)) return;
     try {
       await api(`/api/nodes/${encodeURIComponent(node.id)}`, { method: "DELETE" });
-      toast("remote node removed");
+      toast(`${kind === "agent" ? "agent" : "remote"} node removed`);
       onChanged();
     } catch (e) {
       toast((e as Error).message, true);
@@ -2042,9 +2561,25 @@ function NodeRow({ node, editable, onChanged }: { node: ManagedNode; editable?: 
         }}
       >
         <div className="node-id-block">
-          <div><span className="node-swatch" style={{ background: safeNodeColor }} /><strong>{node.displayName || (node.local ? "local" : node.id)}</strong>{node.metrics?.hostname && node.metrics.hostname !== node.id && <span className="muted"> · {node.metrics.hostname}</span>}</div>
+          <div className="node-title-line">
+            <span className="node-swatch" style={{ background: safeNodeColor }} />
+            <strong>{node.displayName || (node.local ? "local" : node.id)}</strong>
+            <span className={`badge ${kind === "agent" ? "badge-user" : ""}`}>
+              {kind}{kind === "agent" && node.agentVersion ? ` ${node.agentVersion}` : ""}
+            </span>
+            {node.metrics?.hostname && node.metrics.hostname !== node.id && <span className="muted"> · {node.metrics.hostname}</span>}
+          </div>
           <div className="muted node-meta">{[node.metrics?.kernel, node.metrics?.cores != null ? `${node.metrics.cores} cores` : null, node.metrics?.memTotalKb ? `${fmtBytes(node.metrics.memTotalKb * 1024)} RAM` : null].filter(Boolean).join(" · ") || scopeText || "no scopes"}</div>
-          {!!node.labels?.length && <div>{node.labels.map((label) => <span className="badge badge-user" key={label}>{label}</span>)}</div>}
+          {(!!node.labels?.length || !!node.mesh?.length) && (
+            <div className="action-row">
+              {node.mesh?.map((m, idx) => (
+                <span className={`badge ${m.connected ? "badge-running" : ""}`} key={`${m.provider}-${m.selfIp || idx}`} title={m.controlUrl || m.networkId || m.provider}>
+                  <Globe size={11} /> {m.provider}{m.selfIp ? ` ${m.selfIp}` : ""}
+                </span>
+              ))}
+              {node.labels?.map((label) => <span className="badge badge-user" key={label}>{label}</span>)}
+            </div>
+          )}
           {node.errors?.length ? <div className="warn-text">{node.errors.join("; ")}</div> : null}
         </div>
         <span className="grow" />
@@ -2055,8 +2590,9 @@ function NodeRow({ node, editable, onChanged }: { node: ManagedNode; editable?: 
         </span>
       </div>
       <button className="btn btn-sm" onClick={(e) => { e.stopPropagation(); setSel(node.id); navigate("/"); }}><Gauge size={14} /> manage</button>
+      {editable && kind === "agent" && <button className="btn btn-sm" disabled={refreshing} onClick={(e) => { e.stopPropagation(); void handleRefresh(); }}><RefreshCw className={refreshing ? "spin" : ""} size={14} /> refresh</button>}
       {editable && <button className="btn btn-sm" onClick={(e) => { e.stopPropagation(); setLabelDraft(node.labels?.join(", ") || ""); setNameDraft(node.displayName || ""); setColorDraft(safeNodeColor); setLabelsOpen(true); }}><SquarePen size={14} /> edit</button>}
-      {editable && !node.local && !!node.address && <button className="btn btn-sm btn-danger" onClick={(e) => { e.stopPropagation(); removeNode(); }}><Trash2 size={14} /> remove</button>}
+      {removable && <button className="btn btn-sm btn-danger" onClick={(e) => { e.stopPropagation(); void removeNode(); }}><Trash2 size={14} /> remove</button>}
       {labelsOpen && <Overlay title={`Edit ${node.local ? "local" : node.id}`} onClose={() => setLabelsOpen(false)}>
         <div className="stack-form">
           <label className="wizard-field"><span>Display name</span><input className="input" value={nameDraft} onChange={(e) => setNameDraft(e.target.value)} placeholder={node.local ? "local" : node.id} /></label>
@@ -2074,6 +2610,7 @@ function NodeDetail({ node, onClose }: { node: ManagedNode; onClose: () => void 
   const m = node.metrics;
   const memPct = m?.memTotalKb ? Math.round(100 * (1 - (m.memAvailKb || 0) / m.memTotalKb)) : null;
   const scopeLine = (c?: NodeCounts) => c ? `${c.running}/${c.units} running${c.failed ? `, ${c.failed} failed` : ""}` : null;
+  const kind = node.kind || (node.local ? "local" : "ssh");
   return (
     <Overlay title={node.local ? "local host" : node.id} onClose={onClose}>
       <div className="tiles">
@@ -2084,11 +2621,19 @@ function NodeDetail({ node, onClose }: { node: ManagedNode; onClose: () => void 
         {node.failed > 0 && <MetricTile label="failed" value={node.failed} tone="bad" />}
       </div>
       <dl className="kv">
+        <dt>type</dt><dd>{kind}{node.agentVersion ? ` · agent ${node.agentVersion}` : ""}</dd>
         {m?.hostname && <><dt>hostname</dt><dd>{m.hostname}</dd></>}
         {m?.kernel && <><dt>kernel</dt><dd>{m.kernel}</dd></>}
         {m?.cores != null && <><dt>cores</dt><dd>{m.cores}</dd></>}
         {m?.memTotalKb ? <><dt>memory</dt><dd>{fmtBytes(m.memTotalKb * 1024)}</dd></> : null}
-        {node.address && <><dt>address</dt><dd>{node.address}</dd></>}
+        {node.agentUrl ? <><dt>agent url</dt><dd>{node.agentUrl}</dd></> : node.address && <><dt>address</dt><dd>{node.address}</dd></>}
+        {node.lastSeen && <><dt>last seen</dt><dd>{new Date(node.lastSeen).toLocaleString()}</dd></>}
+        {!!node.mesh?.length && (
+          <>
+            <dt>mesh</dt>
+            <dd>{node.mesh.map((ms) => `${ms.provider}${ms.selfIp ? ` (${ms.selfIp})` : ""}${ms.connected ? "" : " offline"}`).join(", ")}</dd>
+          </>
+        )}
         <dt>scopes</dt><dd>{node.scopes.map((s) => s.system ? `${s.label} (rootful)` : `${s.label} (${s.user || "user"} rootless)`).join(", ") || "none"}</dd>
         {scopeLine(node.rootful) && <><dt>rootful</dt><dd>{scopeLine(node.rootful)}</dd></>}
         {scopeLine(node.rootless) && <><dt>rootless</dt><dd>{scopeLine(node.rootless)}</dd></>}
@@ -2861,7 +3406,6 @@ function SecretsView() {
 }
 
 type LocalUser = { name: string; email?: string; role: string; mustChangePassword?: boolean; mustSetEmail?: boolean };
-type APIToken = { name: string; role: string; expiresAt?: string; lastUsedAt?: string; createdAt?: string };
 type SettingItem = { key: string; label: string; value: unknown; source: string; locked: boolean; editable: boolean; restartRequired?: boolean };
 type SettingGroup = { name: string; items: SettingItem[] };
 
@@ -2886,10 +3430,18 @@ function SettingsView({ host }: { host: HostInfo | null }) {
 
 function AccountSettings() {
   const api = useApi();
-  const { auth, toast } = useApiContext();
+  const { auth, setAuth, toast } = useApiContext();
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [repeat, setRepeat] = useState("");
+  const [totpSetup, setTotpSetup] = useState<TOTPSetupResponse | null>(null);
+  const [totpCode, setTotpCode] = useState("");
+  const [disablePassword, setDisablePassword] = useState("");
+  const [disableCode, setDisableCode] = useState("");
+  const [totpBusy, setTotpBusy] = useState(false);
+
+  const isLocalInteractive = !!auth.username && !auth.username.startsWith("token:");
+
   async function changePassword(ev: FormEvent) {
     ev.preventDefault();
     if (newPassword !== repeat) {
@@ -2906,18 +3458,143 @@ function AccountSettings() {
       toast((e as Error).message, true);
     }
   }
+
+  async function beginTOTPSetup() {
+    setTotpBusy(true);
+    try {
+      const res = await apiSetupTOTP(setAuth);
+      setTotpSetup(res);
+      setTotpCode("");
+    } catch (e) {
+      toast((e as Error).message, true);
+    } finally {
+      setTotpBusy(false);
+    }
+  }
+
+  async function confirmEnableTOTP(ev: FormEvent) {
+    ev.preventDefault();
+    if (!totpCode.trim()) return;
+    setTotpBusy(true);
+    try {
+      await apiEnableTOTP(totpCode.trim(), setAuth);
+      setAuth((prev) => ({ ...prev, totpEnabled: true }));
+      setTotpSetup(null);
+      setTotpCode("");
+      toast("two-factor authentication enabled");
+    } catch (e) {
+      toast((e as Error).message, true);
+    } finally {
+      setTotpBusy(false);
+    }
+  }
+
+  async function confirmDisableTOTP(ev: FormEvent) {
+    ev.preventDefault();
+    if (!disablePassword || !disableCode.trim()) return;
+    setTotpBusy(true);
+    try {
+      await apiDisableTOTP(disablePassword, disableCode.trim(), setAuth);
+      setAuth((prev) => ({ ...prev, totpEnabled: false }));
+      setDisablePassword("");
+      setDisableCode("");
+      toast("two-factor authentication disabled");
+    } catch (e) {
+      toast((e as Error).message, true);
+    } finally {
+      setTotpBusy(false);
+    }
+  }
+
   return (
-    <Panel title="Account" icon={UserRound}>
-      <InfoGrid rows={[["username", auth.username || "anonymous"], ["role", auth.role || (auth.readOnly ? "share" : "admin")]]} />
-      {auth.username ? (
-        <form className="stack-form account-password-form" onSubmit={changePassword}>
-          <input className="input" type="password" autoComplete="current-password" placeholder="Current password" value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)} />
-          <input className="input" type="password" autoComplete="new-password" placeholder="New password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} />
-          <input className="input" type="password" autoComplete="new-password" placeholder="Repeat new password" value={repeat} onChange={(e) => setRepeat(e.target.value)} />
-          <button className="btn btn-accent"><KeyRound size={16} /> Change password</button>
-        </form>
-      ) : <p className="muted">Share-link sessions cannot change account settings.</p>}
-    </Panel>
+    <div className="detail-grid">
+      <Panel title="Account" icon={UserRound}>
+        <InfoGrid rows={[
+          ["username", auth.username || "anonymous"],
+          ["role", auth.role || (auth.readOnly ? "share" : "admin")],
+          ...(auth.nodes?.length ? [["node scope", auth.nodes.join(", ")] as [string, string]] : []),
+        ]} />
+        {isLocalInteractive ? (
+          <form className="stack-form account-password-form" onSubmit={changePassword}>
+            <input className="input" type="password" autoComplete="current-password" placeholder="Current password" value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)} />
+            <input className="input" type="password" autoComplete="new-password" placeholder="New password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} />
+            <input className="input" type="password" autoComplete="new-password" placeholder="Repeat new password" value={repeat} onChange={(e) => setRepeat(e.target.value)} />
+            <button className="btn btn-accent"><KeyRound size={16} /> Change password</button>
+          </form>
+        ) : <p className="muted">Share-link and token sessions cannot change account settings.</p>}
+      </Panel>
+      {isLocalInteractive && (
+        <Panel
+          title="Two-Factor Authentication (TOTP)"
+          icon={Shield}
+          action={<span className={`badge ${auth.totpEnabled ? "badge-running" : ""}`}>{auth.totpEnabled ? "Enabled" : "Not enabled"}</span>}
+        >
+          {auth.totpEnabled ? (
+            <>
+              <p className="muted">Your account requires a 6-digit authenticator code at sign-in. Confirm your current password and a valid code to disable 2FA.</p>
+              <form className="stack-form account-password-form" onSubmit={confirmDisableTOTP}>
+                <input className="input" type="password" autoComplete="current-password" placeholder="Current password" value={disablePassword} onChange={(e) => setDisablePassword(e.target.value)} />
+                <input className="input" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9 ]*" maxLength={7} placeholder="6-digit authenticator code" value={disableCode} onChange={(e) => setDisableCode(e.target.value)} />
+                <button className="btn btn-danger" disabled={totpBusy || !disablePassword || !disableCode.trim()}>
+                  {totpBusy ? <RefreshCw className="spin" size={15} /> : <Shield size={15} />} Disable 2FA
+                </button>
+              </form>
+            </>
+          ) : totpSetup ? (
+            <div className="stack-form">
+              <div className="token-qr-row" style={{ borderTop: 0, paddingTop: 0 }}>
+                <div className="token-qr-frame">
+                  <QRCode value={totpSetup.otpauthUri} label="Two-factor authentication QR code" />
+                </div>
+                <div className="token-qr-meta">
+                  <div className="token-qr-title">Scan with authenticator app</div>
+                  <p className="muted">Scan the QR code with any TOTP authenticator app, or enter the secret manually:</p>
+                  <div className="action-row">
+                    <code className="totp-secret">{totpSetup.secret}</code>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => {
+                        navigator.clipboard.writeText(totpSetup.secret)
+                          .then(() => toast("secret copied"))
+                          .catch(() => toast("unable to copy secret", true));
+                      }}
+                    >
+                      <Copy size={14} /> Copy
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <form className="stack-form account-password-form" onSubmit={confirmEnableTOTP}>
+                <input
+                  className="input"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  pattern="[0-9 ]*"
+                  maxLength={7}
+                  placeholder="Enter 6-digit verification code"
+                  value={totpCode}
+                  onChange={(e) => setTotpCode(e.target.value)}
+                />
+                <div className="action-row">
+                  <button type="submit" className="btn btn-accent" disabled={totpBusy || !totpCode.trim()}>
+                    {totpBusy ? <RefreshCw className="spin" size={15} /> : <Check size={15} />} Verify & enable 2FA
+                  </button>
+                  <button type="button" className="btn btn-ghost" onClick={() => { setTotpSetup(null); setTotpCode(""); }}>Cancel</button>
+                </div>
+              </form>
+            </div>
+          ) : (
+            <>
+              <p className="muted">Protect this local account with a time-based one-time password (TOTP) from an authenticator app.</p>
+              <button type="button" className="btn btn-accent" disabled={totpBusy} onClick={beginTOTPSetup}>
+                {totpBusy ? <RefreshCw className="spin" size={16} /> : <QrCode size={16} />} Set up 2FA
+              </button>
+            </>
+          )}
+        </Panel>
+      )}
+    </div>
   );
 }
 
@@ -2941,31 +3618,47 @@ function QRCode({ value, label = "Companion app pairing QR code" }: { value: str
 
 function TokensSettings() {
   const api = useApi();
-  const { toast } = useApiContext();
+  const { setAuth, toast } = useApiContext();
+  const { nodes: fleetNodes } = useNodeSel();
   const [tokens, setTokens] = useState<APIToken[]>([]);
   const [name, setName] = useState("");
   const [role, setRole] = useState("viewer");
   const [expiresAt, setExpiresAt] = useState("");
-  const [created, setCreated] = useState<{ token: string; name: string; role: string } | null>(null);
+  const [nodesInput, setNodesInput] = useState("");
+  const [created, setCreated] = useState<{ token: string; name: string; role: string; nodes?: string[] } | null>(null);
   const [showQR, setShowQR] = useState(true);
   const load = useCallback(async () => {
     const { body } = await api<{ tokens?: APIToken[] }>("/api/tokens");
     setTokens(body.tokens || []);
   }, [api]);
   useEffect(() => { load().catch((e) => toast((e as Error).message, true)); }, [load, toast]);
+  const selectedNodes = useMemo(() => parseNodeList(nodesInput), [nodesInput]);
+  function toggleNodeScope(nodeId: string) {
+    const current = parseNodeList(nodesInput);
+    const next = current.includes(nodeId) ? current.filter((n) => n !== nodeId) : [...current, nodeId];
+    setNodesInput(next.join(", "));
+  }
   async function create() {
     try {
       const createdName = name;
       const createdRole = role;
-      const { body } = await api<{ token?: string }>("/api/tokens", { method: "POST", body: JSON.stringify({ name: createdName, role: createdRole, expiresAt: expiresAt || undefined }) });
+      const scopedNodes = parseNodeList(nodesInput);
+      const body = await apiCreateToken(
+        createdName,
+        createdRole,
+        expiresAt || undefined,
+        scopedNodes.length ? scopedNodes : undefined,
+        setAuth,
+      );
       if (body.token) {
-        setCreated({ token: body.token, name: createdName, role: createdRole });
+        setCreated({ token: body.token, name: createdName, role: createdRole, nodes: body.nodes });
         setShowQR(true);
       } else {
         setCreated(null);
       }
       setName("");
       setExpiresAt("");
+      setNodesInput("");
       toast("token created");
       load();
     } catch (e) {
@@ -2990,7 +3683,10 @@ function TokensSettings() {
       {created && (
         <div className="banner token-banner" role="status">
           <div className="token-banner-top">
-            <span><b>New token ({created.name}):</b> <code>{created.token}</code></span>
+            <span>
+              <b>New token ({created.name}):</b> <code>{created.token}</code>
+              {created.nodes?.length ? <> <span className="badge badge-user">nodes: {created.nodes.join(", ")}</span></> : null}
+            </span>
             <span className="action-row">
               <button
                 type="button"
@@ -3041,15 +3737,48 @@ function TokensSettings() {
         </div>
       )}
       <Panel title="API tokens" icon={KeyRound}>
-        {tokens.length ? tokens.map((t) => <div className="history-row" key={t.name}><code>{t.name}</code><span className="badge">{t.role}</span><span className="muted">last used {t.lastUsedAt || "never"}</span><span className="grow" /><button className="btn btn-sm btn-danger" onClick={() => revoke(t.name)}><Trash2 size={14} /> revoke</button></div>) : <p className="muted">No API tokens yet.</p>}
+        {tokens.length ? tokens.map((t) => (
+          <div className="history-row" key={t.name}>
+            <code>{t.name}</code>
+            <span className="badge">{t.role}</span>
+            {t.nodes?.length
+              ? t.nodes.map((nid) => <span className="badge badge-user" key={nid}><Server size={11} /> {nid}</span>)
+              : <span className="badge badge-subtle">all nodes</span>}
+            <span className="muted">last used {t.lastUsedAt || "never"}</span>
+            <span className="grow" />
+            <button className="btn btn-sm btn-danger" onClick={() => revoke(t.name)}><Trash2 size={14} /> revoke</button>
+          </div>
+        )) : <p className="muted">No API tokens yet.</p>}
       </Panel>
       <Panel title="Create token" icon={Plus}>
         <div className="filterbar">
           <input className="input" placeholder="name" value={name} onChange={(e) => setName(e.target.value)} />
           <select className="input" value={role} onChange={(e) => setRole(e.target.value)}><option value="viewer">viewer</option><option value="admin">admin</option></select>
           <input className="input" placeholder="expires RFC3339 optional" value={expiresAt} onChange={(e) => setExpiresAt(e.target.value)} />
+          <input className="input" placeholder="nodes (optional, blank = all)" value={nodesInput} onChange={(e) => setNodesInput(e.target.value)} />
           <button className="btn btn-accent" disabled={!name} onClick={create}><Plus size={16} /> Create</button>
         </div>
+        {fleetNodes.length > 0 && (
+          <div className="token-node-picks">
+            <span className="muted">Restrict to nodes:</span>
+            {fleetNodes.map((n) => {
+              const active = selectedNodes.includes(n.id);
+              return (
+                <button
+                  key={n.id}
+                  type="button"
+                  className={`chip chip-toggle ${active ? "active" : ""}`}
+                  onClick={() => toggleNodeScope(n.id)}
+                >
+                  <Server size={11} /> {n.displayName || n.id}
+                </button>
+              );
+            })}
+            {selectedNodes.length > 0 && (
+              <button type="button" className="btn btn-sm btn-ghost" onClick={() => setNodesInput("")}>All nodes</button>
+            )}
+          </div>
+        )}
       </Panel>
     </>
   );
@@ -3060,11 +3789,15 @@ function BackupSettings() {
   const { toast } = useApiContext();
   const [file, setFile] = useState<File | null>(null);
   const [changes, setChanges] = useState<Array<{ path: string; scope?: string; name?: string; action: string }>>([]);
+  const [signatureStatus, setSignatureStatus] = useState<string>("");
+  const [previewLoaded, setPreviewLoaded] = useState(false);
   async function preview() {
     if (!file) return;
     try {
-      const { body } = await api<{ changes?: typeof changes }>("/api/restore?dryRun=1", { method: "POST", body: file, headers: { "Content-Type": "application/gzip" } });
+      const { body } = await api<{ changes?: typeof changes; signatureStatus?: string }>("/api/restore?dryRun=1", { method: "POST", body: file, headers: { "Content-Type": "application/gzip" } });
       setChanges(body.changes || []);
+      setSignatureStatus(body.signatureStatus || "");
+      setPreviewLoaded(true);
       toast("restore preview loaded");
     } catch (e) {
       toast((e as Error).message, true);
@@ -3080,14 +3813,23 @@ function BackupSettings() {
       toast((e as Error).message, true);
     }
   }
+  const sigMeta = signatureStatusMeta(signatureStatus);
   return (
     <Panel title="Backup" icon={Download} action={<a className="btn btn-accent" href="/api/backup"><Download size={16} /> Download</a>}>
       <p className="muted">Export Rookery metadata and managed Quadlet files as a tar.gz archive.</p>
       <div className="filterbar">
-        <input className="input" type="file" accept=".gz,.tgz,.tar.gz,application/gzip" onChange={(e) => { setFile(e.target.files?.[0] || null); setChanges([]); }} />
+        <input className="input" type="file" accept=".gz,.tgz,.tar.gz,application/gzip" onChange={(e) => { setFile(e.target.files?.[0] || null); setChanges([]); setSignatureStatus(""); setPreviewLoaded(false); }} />
         <button className="btn" disabled={!file} onClick={preview}><Upload size={16} /> Preview restore</button>
         <button className="btn btn-danger" disabled={!file || !changes.length} onClick={restore}><RefreshCw size={16} /> Confirm restore</button>
       </div>
+      {sigMeta && (
+        <div className="action-row" style={{ marginTop: 10 }}>
+          <span className={`badge ${sigMeta.tone === "ok" ? "badge-running" : "badge-warn"}`}>
+            {sigMeta.tone === "ok" ? <ShieldCheck size={13} /> : <AlertTriangle size={13} />} {sigMeta.label}
+          </span>
+        </div>
+      )}
+      {previewLoaded && changes.length === 0 && <p className="muted" style={{ marginTop: 10 }}>No changes required for this archive.</p>}
       {changes.length > 0 && <div className="settings-list">{changes.map((c) => <div className="history-row" key={c.path}><span className="grow"><code>{c.path}</code></span><span className={`badge ${c.action === "overwrite" ? "badge-warn" : ""}`}>{c.action}</span></div>)}</div>}
     </Panel>
   );

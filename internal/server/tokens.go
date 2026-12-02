@@ -42,9 +42,10 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Name      string `json:"name"`
-		Role      string `json:"role"`
-		ExpiresAt string `json:"expiresAt"`
+		Name      string   `json:"name"`
+		Role      string   `json:"role"`
+		ExpiresAt string   `json:"expiresAt"`
+		Nodes     []string `json:"nodes"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		httpError(w, http.StatusBadRequest, "invalid JSON body")
@@ -61,6 +62,20 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 	if req.Role != userstore.RoleAdmin && req.Role != userstore.RoleViewer {
 		httpError(w, http.StatusBadRequest, "role must be admin or viewer")
 		return
+	}
+	var cleanNodes []string
+	seenNode := map[string]bool{}
+	for _, n := range req.Nodes {
+		n = strings.TrimSpace(n)
+		if n == "" || seenNode[n] {
+			continue
+		}
+		if !nodeIDRe.MatchString(n) {
+			httpError(w, http.StatusBadRequest, "invalid node id in token scope")
+			return
+		}
+		seenNode[n] = true
+		cleanNodes = append(cleanNodes, n)
 	}
 	var exp time.Time
 	if req.ExpiresAt != "" {
@@ -80,12 +95,12 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if err := appdb.PutAPIToken(s.users.DB(), bearerHash(value), req.Name, req.Role, exp); err != nil {
+	if err := appdb.PutAPIToken(s.users.DB(), bearerHash(value), req.Name, req.Role, exp, cleanNodes); err != nil {
 		httpError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	s.audit(r, "token.create", req.Name, map[string]any{"role": req.Role, "expiresAt": req.ExpiresAt})
-	writeJSON(w, http.StatusOK, map[string]any{"token": value, "name": req.Name, "role": req.Role})
+	s.audit(r, "token.create", req.Name, map[string]any{"role": req.Role, "expiresAt": req.ExpiresAt, "nodes": cleanNodes})
+	writeJSON(w, http.StatusOK, map[string]any{"token": value, "name": req.Name, "role": req.Role, "nodes": cleanNodes})
 }
 
 func (s *Server) handleDeleteToken(w http.ResponseWriter, r *http.Request) {

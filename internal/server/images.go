@@ -52,8 +52,15 @@ func (s *Server) handlePruneImages(w http.ResponseWriter, r *http.Request) {
 			}
 			switch {
 			case area.ViaAgent():
-				res, err := area.Agent.Resources(r.Context(), area.AgentScope)
-				if err != nil {
+				pr, err := area.Agent.PruneImages(r.Context(), area.AgentScope, true)
+				if err == nil {
+					count += len(pr.Deleted)
+					reclaimed += pr.ReclaimedBytes
+					continue
+				}
+				// Fallback for older pre-v0.5.0 agents without /v1/images/prune.
+				res, listErr := area.Agent.Resources(r.Context(), area.AgentScope)
+				if listErr != nil {
 					scopeErrors[area.Label] = err.Error()
 					continue
 				}
@@ -61,8 +68,8 @@ func (s *Server) handlePruneImages(w http.ResponseWriter, r *http.Request) {
 					if rr.Kind != "image" || rr.Used {
 						continue
 					}
-					if err := area.Agent.DeleteResource(r.Context(), area.AgentScope, "image", rr.Name); err != nil {
-						scopeErrors[area.Label] = err.Error()
+					if delErr := area.Agent.DeleteResource(r.Context(), area.AgentScope, "image", rr.Name); delErr != nil {
+						scopeErrors[area.Label] = delErr.Error()
 						continue
 					}
 					count++
@@ -84,6 +91,37 @@ func (s *Server) handlePruneImages(w http.ResponseWriter, r *http.Request) {
 		s.audit(r, "images.prune", "all", map[string]any{"all": true, "removed": count})
 		s.broadcastEvent("resources.changed", map[string]any{"kind": "image", "action": "prune"})
 		writeJSON(w, http.StatusOK, map[string]any{"reclaimedBytes": reclaimed, "removed": count, "scopeErrors": scopeErrors})
+		return
+	}
+	node := r.URL.Query().Get("node")
+	if node != "" {
+		var reclaimed int64
+		var removed int
+		scopeErrors := map[string]string{}
+		for _, area := range s.areasSnapshot() {
+			if areaNodeID(area) != node {
+				continue
+			}
+			if area.ViaAgent() {
+				pr, err := area.Agent.PruneImages(r.Context(), area.AgentScope, false)
+				if err != nil {
+					scopeErrors[area.Label] = err.Error()
+					continue
+				}
+				removed += len(pr.Deleted)
+				reclaimed += pr.ReclaimedBytes
+			} else if lp, ok := s.localBackend(area).(imagesAPI); ok {
+				b, err := lp.PruneImages(r.Context())
+				if err != nil {
+					scopeErrors[area.Label] = err.Error()
+					continue
+				}
+				reclaimed += b
+			}
+		}
+		s.audit(r, "images.prune", "dangling:"+node, map[string]any{"reclaimedBytes": reclaimed, "removed": removed})
+		s.broadcastEvent("resources.changed", map[string]any{"kind": "image", "action": "prune"})
+		writeJSON(w, http.StatusOK, map[string]any{"reclaimedBytes": reclaimed, "removed": removed, "scopeErrors": scopeErrors})
 		return
 	}
 	ip, ok := s.imagesClient(w)
