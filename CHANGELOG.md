@@ -5,6 +5,41 @@ GitHub release notes may include the full commit list.
 
 ## Unreleased
 
+## v0.3.0-alpha - 2026-12-03
+
+### Added
+
+- **Control-plane mTLS, per-agent tokens, and native HTTPS**: Added
+  `-agent-ca`, `-agent-cert`, and `-agent-key` for mTLS to `rookery-agent`
+  nodes, per-agent Bearer tokens, and native TLS termination via `-tls-cert`
+  and `-tls-key`.
+- **Overlay mesh discovery (`/api/mesh`, `/api/mesh/config`)**: Auto-detects
+  local overlay networks and integrates with Headscale/Tailscale, NetBird, and
+  ZeroTier APIs to discover online mesh peers and onboard them as Agent or SSH
+  nodes in one click from the Fleet UI.
+- **Runtime agent management & SSH host-key pinning**: Add, refresh, and remove
+  agent nodes at runtime without restarting Rookery; inspect and pin SSH
+  host-key fingerprints; and extend agent parity to image updates, unused image
+  pruning, Podman secrets, and backup/restore.
+- **TOTP 2FA, node-scoped API tokens, and signed backup manifests**: Added
+  RFC 6238 TOTP two-factor authentication for local accounts, API tokens scoped
+  to specific fleet nodes, and strict SHA-256 + HMAC verification on backup
+  manifests.
+- **Recursive subdirectory Quadlets & Podman auto-update**: Added recursive
+  subdirectory Quadlet discovery with stack and `AutoUpdate` badges in the UI,
+  plus a `/api/auto-update` endpoint.
+- **SLSA build provenance attestations**: Added build provenance attestations
+  for release binaries and container images in CI, and updated `docs/openapi.yaml`
+  and `rookery-agent-api` to `v0.9.0`.
+
+### Changed
+
+- **New Rookery brand identity**: Replaced the placeholder Noto Emoji seal with
+  the custom geometric **Quadlet Pod Colony** pure-vector SVG logo (`assets/logo.svg`,
+  `web/public/logo.svg`), regenerated `icon-192.png`, `icon-512.png`, and an
+  opaque full-bleed `apple-touch-icon.png`, updated `theme-color` to `#0a1216`,
+  and bumped the PWA shell cache to `rookery-shell-v2`.
+
 ## v0.2.0-alpha - 2026-11-30
 
 ### Added
