@@ -682,8 +682,7 @@ function isActive(pathname: string, to: string) {
   return pathname === to || pathname.startsWith(`${to}/`);
 }
 
-// The Noto Emoji seal (Apache-2.0) on the brand badge — the same seal the
-// 🦭 emoji renders, but consistent across platforms and crisp at any size.
+// Rookery geometric pod-colony emblem served from /logo.svg.
 function BrandMark() {
   return <img className="brand-mark" src="/logo.svg" alt="" aria-hidden="true" />;
 }
